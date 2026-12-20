@@ -37,6 +37,8 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, wi
 ## Build and Run
 
 ```bash
+bun run check   # cargo fmt --check, cargo clippy -D warnings, cargo test (CI runs the same steps)
+bun run fmt     # cargo fmt
 cargo build --release
 PORT=8787 UPSTREAM_URL=https://inference.compute.cheap/v1/chat/completions ./target/release/delta-proxy
 ```
