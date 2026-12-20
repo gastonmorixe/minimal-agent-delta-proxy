@@ -40,3 +40,15 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, wi
 cargo build --release
 PORT=8787 UPSTREAM_URL=https://inference.compute.cheap/v1/chat/completions ./target/release/delta-proxy
 ```
+
+## Use with the CLI
+
+The CLI reaches this proxy through the `generic-endpoint` provider plugin and the `openai-chat-delta` wire surface. The `--proxy-speedup-endpoint`, `--proxy-speedup-key` and `--proxy-speedup-surface` flags set the endpoint, the key and the surface. See the [CLI README](https://github.com/gastonmorixe/minimal-agent-cli/blob/main/README.md#delta-proxy) for the flags and their env vars, and the [ma-llm-generic-endpoint-plugin README](https://github.com/gastonmorixe/minimal-agent-plugins/blob/main/ma-llm-generic-endpoint-plugin/README.md) for the plugin and the delta surface.
+
+## License
+
+Copyright (c) 2025-2026 Gaston Morixe. All rights reserved.
+
+This software is proprietary and confidential. No license is granted to use,
+copy, modify, merge, publish, distribute, sublicense, or sell copies of the
+software except as expressly authorized in writing by the copyright holder.
