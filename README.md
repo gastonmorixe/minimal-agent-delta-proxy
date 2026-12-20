@@ -6,6 +6,52 @@ Today it supports one pair: minimal-agent delta envelope in, OpenAI chat complet
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, wire envelope schema, lock ordering, eviction rules, and error codes.
 
+## Quick install
+
+macOS (Apple silicon) and Linux (x64, arm64). No sudo. The installer installs the binary to `~/.local/bin`. It does not start a service and does not make or print a key.
+
+Today only nightly builds exist:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/gastonmorixe/minimal-agent-delta-proxy/main/install.sh | sh -s -- --channel nightly
+```
+
+Stable comes with v0.1.0. Then the plain command (no flag) works:
+
+```sh
+curl -fsSL https://github.com/gastonmorixe/minimal-agent-delta-proxy/releases/latest/download/install.sh | sh
+```
+
+Until then, the plain command exits with code 3 and the message `no stable release yet, use --channel nightly`. It does not fall back to a nightly.
+
+Options (after `sh -s --`):
+
+| Option | Meaning |
+| --- | --- |
+| `--channel nightly` | The newest nightly. The default is `stable`. |
+| `--version 0.2.0` | One exact release: `0.2.0`, `v0.2.0` or a nightly label. Wins over `--channel`. |
+| `--prefix DIR` | Install dir. The default is `~/.local/bin`. |
+| `--uninstall` | Remove `delta-proxy` and `delta-proxy.old` from the prefix. Keys and config stay. |
+
+To read the script first: `curl -fsSLO <url>`, read `install.sh`, then `sh install.sh --channel nightly`.
+
+The script checks each tarball against `SHA256SUMS` and installs nothing on a mismatch. Run it again to upgrade. The previous binary stays as `delta-proxy.old`. Exit codes: 0 ok, 1 failed, 2 bad arguments, 3 no stable release yet, 4 no release or no build for this host, 5 dir not writable. Intel macOS has no build: use `cargo install --git https://github.com/gastonmorixe/minimal-agent-delta-proxy`.
+
+Next steps after the install:
+
+1. Make a key with `openssl rand -hex 32`. Put it in `~/.minimal-agent/delta-proxy/keys/proxy-keys.jsonc` with mode `600`:
+
+   ```jsonc
+   {
+     "keys": [
+       { "name": "laptop", "key": "<hex>", "enabled": true },
+     ]
+   }
+   ```
+
+2. Run it in the foreground: `UPSTREAM_URL=https://api.openai.com/v1 delta-proxy`. It listens on `127.0.0.1:8787`.
+3. To run it as a launchd or systemd service, use [`deploy/deploy.sh`](deploy/deploy.sh). See "Run as a macOS LaunchAgent" and "Run as a Linux systemd service" below.
+
 ## Endpoints
 
 | Method and Path | Behavior |
@@ -76,7 +122,7 @@ A delta stream that fails sends one `data: {"error": {"code": "...", "message": 
 ## Build and Run
 
 ```bash
-bun run check   # cargo fmt --check, cargo clippy -D warnings, cargo test (CI runs the same steps)
+bun run check   # cargo fmt --check, cargo clippy -D warnings, cargo test, then the install.sh test (CI runs the same steps)
 bun run fmt     # cargo fmt
 cargo build --release
 DELTA_PROXY_KEY="$(openssl rand -hex 32)" UPSTREAM_URL=https://api.openai.com/v1 ./target/release/delta-proxy
@@ -96,6 +142,7 @@ Assets of each release:
 1. `delta-proxy-<label>-<target>.tar.gz`. The label is the tag without the `v`. Each tarball holds `delta-proxy` and `README.md`.
 2. `SHA256SUMS` for every tarball. Check with `sha256sum -c SHA256SUMS`.
 3. `build-info.json` with the tag, version, channel, git sha, build date, rustc and targets.
+4. `install.sh`, the installer of "Quick install", fixed for that release. `SHA256SUMS` does not cover it.
 
 Targets: `darwin-arm64`, `linux-x64` and `linux-arm64`. The Linux binaries are static (musl). Each tarball has a build provenance attestation. Check one with `gh attestation verify <file> -R <owner>/<repo>`.
 

@@ -40,3 +40,30 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+  installer:
+    name: installer
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install shellcheck, dash, busybox and wget
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck dash busybox wget
+
+      - name: Lint install.sh
+        run: |
+          shellcheck -s sh install.sh
+          dash -n install.sh
+          busybox sh -n install.sh
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Fake release test
+        run: bun test tests/install-sh.test.ts

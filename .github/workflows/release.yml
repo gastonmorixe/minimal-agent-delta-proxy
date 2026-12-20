@@ -15,7 +15,8 @@ name: Release
 # with every asset, attestations, then publish, then prune nightlies).
 #
 # Assets: delta-proxy-<label>-<target>.tar.gz (holds `delta-proxy` and
-# README.md), SHA256SUMS and build-info.json. <label> is the tag without `v`.
+# README.md), SHA256SUMS, build-info.json and install.sh. <label> is the tag
+# without `v`. SHA256SUMS covers the tarballs only.
 on:
   push:
     tags:
@@ -311,8 +312,10 @@ jobs:
           else
             args+=(--generate-notes)
           fi
+          # install.sh is attached as is. SHA256SUMS covers only the
+          # tarballs: the installer cannot verify itself.
           gh release create "${TAG}" "${args[@]}" \
-            dist/*.tar.gz dist/SHA256SUMS dist/build-info.json
+            dist/*.tar.gz dist/SHA256SUMS dist/build-info.json install.sh
 
       - name: Publish release
         run: |
