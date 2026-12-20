@@ -58,7 +58,9 @@ mod auth;
 mod config;
 mod home;
 mod jsonc;
+mod target_word;
 mod upstream;
+mod version;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -925,6 +927,12 @@ fn startup(env: &dyn Fn(&str) -> Option<String>) -> Result<(Config, u16), String
 
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(out) = version::output_for(&args, &version::BUILD) {
+        println!("{out}");
+        return;
+    }
+
     let env = |k: &str| std::env::var(k).ok();
     let (cfg, port) = match startup(&env) {
         Ok(v) => v,

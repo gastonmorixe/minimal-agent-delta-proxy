@@ -1,0 +1,329 @@
+name: Release
+
+# Builds `delta-proxy` for macOS and Linux and publishes it on this repo's
+# GitHub Releases.
+#
+# Channels
+#   stable   push of a `v<version>` tag. The tag must equal `v` + the
+#            Cargo.toml version. Marked latest. A workflow_dispatch with
+#            channel=stable also works, but only when run ON that tag.
+#   nightly  workflow_dispatch with channel=nightly (the default). Pre-release
+#            tagged `v<version>-nightly.<YYYYMMDDTHHMMSSZ>` (UTC). The newest
+#            7 nightlies are kept: older ones lose the release and the tag.
+#
+# Jobs: prepare -> build (one native runner per target) -> release (draft
+# with every asset, attestations, then publish, then prune nightlies).
+#
+# Assets: delta-proxy-<label>-<target>.tar.gz (holds `delta-proxy` and
+# README.md), SHA256SUMS and build-info.json. <label> is the tag without `v`.
+on:
+  push:
+    tags:
+      - "v*"
+      # This workflow creates the nightly tags itself.
+      - "!v*-nightly.*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "nightly, or stable (run it on the v<version> tag)"
+        type: choice
+        options:
+          - nightly
+          - stable
+        default: nightly
+
+# One run per ref at a time. A queued run waits, it never cancels a publish.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: prepare (tag, label, channel)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      channel: ${{ steps.meta.outputs.channel }}
+      version: ${{ steps.meta.outputs.version }}
+      label: ${{ steps.meta.outputs.label }}
+      tag: ${{ steps.meta.outputs.tag }}
+      name: ${{ steps.meta.outputs.name }}
+      sha: ${{ steps.meta.outputs.sha }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve version, channel and tag
+        id: meta
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+        run: |
+          set -euo pipefail
+          # The first `version = "..."` line of the [package] table.
+          VERSION="$(awk '
+            /^\[/ { in_pkg = ($0 == "[package]") }
+            in_pkg && /^version[[:space:]]*=/ {
+              gsub(/^version[[:space:]]*=[[:space:]]*"|"[[:space:]]*$/, "")
+              print
+              exit
+            }' Cargo.toml)"
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::could not read a x.y.z version from Cargo.toml (got '${VERSION}')"
+            exit 1
+          fi
+          CHANNEL=stable
+          if [[ "${EVENT}" == "workflow_dispatch" ]]; then CHANNEL="${INPUT_CHANNEL:-nightly}"; fi
+          SHA="$(git rev-parse HEAD)"
+          # SOURCE_DATE_EPOCH is the commit time, so the build date is reproducible.
+          EPOCH="$(git log -1 --format=%ct HEAD)"
+          case "${CHANNEL}" in
+            stable)
+              if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+                echo "::error::a stable release runs on a v<version> tag (got ${GITHUB_REF}): push the tag, or dispatch on it"
+                exit 1
+              fi
+              TAG="${GITHUB_REF#refs/tags/}"
+              LABEL="${TAG#v}"
+              if [[ "${TAG}" != "v${VERSION}" ]]; then
+                echo "::error::stable tag ${TAG} does not match Cargo.toml version ${VERSION}"
+                exit 1
+              fi
+              NAME="delta-proxy ${TAG}"
+              ;;
+            nightly)
+              STAMP="$(date -u +'%Y%m%dT%H%M%SZ')"
+              LABEL="${VERSION}-nightly.${STAMP}"
+              TAG="v${LABEL}"
+              NAME="delta-proxy ${TAG} (nightly)"
+              ;;
+            *)
+              echo "::error::unknown channel '${CHANNEL}'"
+              exit 1
+              ;;
+          esac
+          {
+            echo "channel=${CHANNEL}"
+            echo "version=${VERSION}"
+            echo "label=${LABEL}"
+            echo "tag=${TAG}"
+            echo "name=${NAME}"
+            echo "sha=${SHA}"
+            echo "source_date_epoch=${EPOCH}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Release: ${NAME} channel=${CHANNEL} sha=${SHA}"
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: darwin-arm64
+            triple: aarch64-apple-darwin
+            runner: macos-latest
+          - target: linux-x64
+            triple: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: linux-arm64
+            triple: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    env:
+      DP_CHANNEL: ${{ needs.prepare.outputs.channel }}
+      DP_VERSION_LABEL: ${{ needs.prepare.outputs.label }}
+      SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.source_date_epoch }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+
+      # Static musl builds on a native runner. `ring` compiles C, so the
+      # musl-gcc wrapper is the C compiler for the musl target.
+      - name: Install musl tools
+        if: runner.os == 'Linux'
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          echo "CC_${TRIPLE//-/_}=musl-gcc" >> "${GITHUB_ENV}"
+
+      - name: Build
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: cargo build --release --locked --target "${TRIPLE}"
+
+      - name: Smoke test
+        env:
+          TARGET: ${{ matrix.target }}
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          set -euo pipefail
+          bin="target/${TRIPLE}/release/delta-proxy"
+          out="$("${bin}" --version)"
+          echo "${out}"
+          if [[ "${out}" != *"${DP_VERSION_LABEL}"* || "${out}" != *" ${TARGET} "* ]]; then
+            echo "::error::--version output lacks label ${DP_VERSION_LABEL} or target ${TARGET}"
+            exit 1
+          fi
+          "${bin}" version --json | jq -e --arg l "${DP_VERSION_LABEL}" --arg t "${TARGET}" \
+            '.version == $l and .target == $t'
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            info="$(file "${bin}")"
+            echo "${info}"
+            if [[ "${info}" != *static* ]]; then
+              echo "::error::${bin} is not statically linked"
+              exit 1
+            fi
+          fi
+
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          set -euo pipefail
+          stage="${RUNNER_TEMP}/stage"
+          out="${RUNNER_TEMP}/out"
+          mkdir -p "${stage}" "${out}"
+          cp "target/${TRIPLE}/release/delta-proxy" "${stage}/delta-proxy"
+          cp README.md "${stage}/README.md"
+          chmod 0755 "${stage}/delta-proxy"
+          tar -C "${stage}" -czf "${out}/delta-proxy-${DP_VERSION_LABEL}-${TARGET}.tar.gz" delta-proxy README.md
+          rustc -V > "${RUNNER_TEMP}/rustc-${TARGET}.txt"
+          ls -l "${out}"
+
+      - name: Upload tarball
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target }}
+          path: ${{ runner.temp }}/out/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload rustc version
+        uses: actions/upload-artifact@v7
+        with:
+          name: rustc-${{ matrix.target }}
+          path: ${{ runner.temp }}/rustc-${{ matrix.target }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: release ${{ needs.prepare.outputs.tag }}
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      LABEL: ${{ needs.prepare.outputs.label }}
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      NAME: ${{ needs.prepare.outputs.name }}
+      SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.source_date_epoch }}
+      TARGETS: darwin-arm64 linux-x64 linux-arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - name: Download tarballs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Download rustc versions
+        uses: actions/download-artifact@v8
+        with:
+          pattern: rustc-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/rustc
+
+      - name: Write SHA256SUMS and build-info.json
+        run: |
+          set -euo pipefail
+          cd dist
+          for t in ${TARGETS}; do
+            f="delta-proxy-${LABEL}-${t}.tar.gz"
+            if [[ ! -f "${f}" ]]; then
+              echo "::error::missing asset ${f}"
+              exit 1
+            fi
+          done
+          sha256sum -- *.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          RUSTC="$(cat "${RUNNER_TEMP}"/rustc/rustc-*.txt | sort -u | paste -sd ',' -)"
+          BUILD_DATE="$(date -u -d "@${SOURCE_DATE_EPOCH}" +'%Y-%m-%dT%H:%M:%SZ')"
+          # shellcheck disable=SC2086
+          jq -n \
+            --arg tag "${TAG}" \
+            --arg version "${LABEL}" \
+            --arg channel "${CHANNEL}" \
+            --arg git_sha "${SHA}" \
+            --arg build_date "${BUILD_DATE}" \
+            --arg rustc "${RUSTC}" \
+            --args \
+            '{tag: $tag, version: $version, channel: $channel, git_sha: $git_sha,
+              build_date: $build_date, rustc: $rustc, targets: $ARGS.positional}' \
+            ${TARGETS} > build-info.json
+          cat SHA256SUMS build-info.json
+          ls -l
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*.tar.gz
+
+      # The release stays a draft until every asset is attached.
+      - name: Create draft release
+        run: |
+          set -euo pipefail
+          args=(--repo "${GITHUB_REPOSITORY}" --draft --target "${SHA}" --title "${NAME}")
+          if [[ "${CHANNEL}" == "nightly" ]]; then
+            args+=(--prerelease --notes "Nightly build of ${SHA}. Not for production.")
+          else
+            args+=(--generate-notes)
+          fi
+          gh release create "${TAG}" "${args[@]}" \
+            dist/*.tar.gz dist/SHA256SUMS dist/build-info.json
+
+      - name: Publish release
+        run: |
+          set -euo pipefail
+          if [[ "${CHANNEL}" == "stable" ]]; then
+            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --draft=false --latest
+          else
+            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --draft=false --prerelease --latest=false
+          fi
+          gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json tagName,isDraft,isPrerelease,url
+
+      - name: Keep the newest 7 nightlies
+        if: needs.prepare.outputs.channel == 'nightly'
+        run: scripts/release/prune-nightlies.sh --repo "${GITHUB_REPOSITORY}" --keep 7 --current "${TAG}"

@@ -61,6 +61,38 @@ cargo build --release
 DELTA_PROXY_KEY="$(openssl rand -hex 32)" UPSTREAM_URL=https://api.openai.com/v1 ./target/release/delta-proxy
 ```
 
+## Releases
+
+The workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) builds and publishes the releases.
+
+Tags:
+
+1. Stable: `v<x.y.z>`. Push the tag to release. The tag must equal `v` plus the `Cargo.toml` version, else the job fails. A stable release is marked latest.
+2. Nightly: `v<x.y.z>-nightly.<YYYYMMDDTHHMMSSZ>` (UTC). The workflow makes the tag. A nightly is a pre-release. The newest 7 nightlies stay. Older ones lose the release and the tag.
+
+Assets of each release:
+
+1. `delta-proxy-<label>-<target>.tar.gz`. The label is the tag without the `v`. Each tarball holds `delta-proxy` and `README.md`.
+2. `SHA256SUMS` for every tarball. Check with `sha256sum -c SHA256SUMS`.
+3. `build-info.json` with the tag, version, channel, git sha, build date, rustc and targets.
+
+Targets: `darwin-arm64`, `linux-x64` and `linux-arm64`. The Linux binaries are static (musl). Each tarball has a build provenance attestation. Check one with `gh attestation verify <file> -R <owner>/<repo>`.
+
+Start a nightly:
+
+```bash
+gh workflow run release.yml -f channel=nightly --ref main
+```
+
+Show the build of a binary:
+
+```bash
+delta-proxy --version          # also -V or `delta-proxy version`
+delta-proxy version --json
+```
+
+The line is `delta-proxy <label> (<short sha> <date> <target> <channel>)`. A local `cargo build` shows the channel `dev`.
+
 ## Run as a macOS LaunchAgent
 
 Use launchd to run the proxy, not `nohup`. Then launchd starts it again when it exits or crashes. The template is [`deploy/com.gaston.delta-proxy.plist`](deploy/com.gaston.delta-proxy.plist).
