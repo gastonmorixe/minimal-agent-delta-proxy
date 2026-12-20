@@ -274,6 +274,29 @@ fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
     json_response(status, json!({"error": {"code": code, "message": message}}))
 }
 
+/// Map a failed upstream send to a fixed code (S07). The client never gets
+/// reqwest text or the URL: both can hold an internal address or a key in
+/// the query. The log line has the error with no URL, and no header.
+fn upstream_send_error(e: reqwest::Error) -> Response {
+    let (status, code, message) = if e.is_timeout() {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            "upstream_timeout",
+            "upstream timed out",
+        )
+    } else if e.is_connect() {
+        (
+            StatusCode::BAD_GATEWAY,
+            "upstream_unreachable",
+            "upstream is unreachable",
+        )
+    } else {
+        (StatusCode::BAD_GATEWAY, "upstream_error", "upstream failed")
+    };
+    eprintln!("delta-proxy: upstream {code}: {:?}", e.without_url());
+    error_response(status, code, message)
+}
+
 /// Middleware: every route behind it needs a valid `X-Delta-Proxy-Key`.
 /// A failure logs nothing about the presented key.
 async fn require_proxy_key(
@@ -325,10 +348,7 @@ async fn passthrough(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
         .await;
     match res {
         Ok(r) => stream_response(r),
-        Err(e) => json_response(
-            StatusCode::BAD_GATEWAY,
-            json!({"error": {"message": format!("upstream: {e}"), "type": "upstream_error"}}),
-        ),
+        Err(e) => upstream_send_error(e),
     }
 }
 
@@ -754,10 +774,7 @@ async fn delta(
         Err(e) => {
             release(&app, &sid).await;
             guard.disarm();
-            return json_response(
-                StatusCode::BAD_GATEWAY,
-                json!({"error": {"message": format!("upstream: {e}"), "type": "upstream_error"}}),
-            );
+            return upstream_send_error(e);
         }
     };
     if !r.status().is_success() {
@@ -2447,6 +2464,41 @@ mod tests {
             .contains_key(&scoped_key(&ta, "shared-id")));
         assert!(!app.sessions.lock().await.contains_key("shared-id"));
         assert!(app.media.lock().await.contains_key(&scoped_key(&ta, &sha)));
+    }
+
+    #[tokio::test]
+    async fn test_http_upstream_errors_are_fixed_codes() {
+        // A dead upstream with a key in the query: the reply must hold no
+        // reqwest text, no URL, no address and no query value.
+        let app = make_app(
+            "http://127.0.0.1:1/v1/chat/completions?api_key=sekrit".into(),
+            DEFAULT_MEDIA_CAP_BYTES,
+        );
+        let base = spawn_proxy(app.clone()).await;
+        let client = test_client();
+        for (path, body) in [
+            (
+                "/v1/chat/completions",
+                json!({"model": "m", "messages": []}),
+            ),
+            ("/v1/delta/chat/completions", delta_body("s-dead", "t1")),
+        ] {
+            let r = client
+                .post(format!("{base}{path}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_GATEWAY, "{path}");
+            let text = r.text().await.unwrap();
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["error"]["code"], "upstream_unreachable", "{path}: {text}");
+            for leak in ["127.0.0.1", "sekrit", "error sending", "http://"] {
+                assert!(!text.contains(leak), "{path} leaks {leak:?}: {text}");
+            }
+        }
+        let s = app.sessions.lock().await;
+        assert!(!s.get(&tkey(&app, "s-dead")).unwrap().in_flight);
     }
 
     #[tokio::test]
