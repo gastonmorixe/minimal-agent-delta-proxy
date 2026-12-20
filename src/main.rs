@@ -332,6 +332,137 @@ fn upstream_send_error(e: reqwest::Error) -> Response {
     error_response(status, code, message)
 }
 
+/// The most bytes of a non-2xx upstream body that the proxy reads (S07).
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// The most bytes of the provider message in an `upstream_error` reply.
+const MAX_ERROR_MESSAGE_BYTES: usize = 1024;
+/// The most bytes of a non-2xx upstream body in the log line.
+const MAX_ERROR_LOG_BYTES: usize = 1024;
+/// The longest time to read a non-2xx upstream body.
+const ERROR_BODY_READ_TIME: Duration = Duration::from_secs(5);
+/// The codes that the proxy sends itself. A provider code with one of these
+/// names would start a delta retry in the client, so it becomes
+/// `upstream_error`.
+const PROXY_ERROR_CODES: &[&str] = &[
+    "session_unknown",
+    "prefix_mismatch",
+    "turn_in_flight",
+    "media_missing",
+    "unauthorized",
+    "bad_upstream",
+    "bad_envelope",
+];
+
+/// Read at most `cap` bytes of `r` in at most `limit`, then drop the rest.
+async fn read_capped(r: reqwest::Response, cap: usize, limit: Duration) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut s = r.bytes_stream();
+    let _ = tokio::time::timeout(limit, async {
+        while let Some(Ok(chunk)) = s.next().await {
+            let room = cap - out.len();
+            out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            if out.len() >= cap {
+                break;
+            }
+        }
+    })
+    .await;
+    out
+}
+
+/// The longest prefix of `s` with at most `max` bytes, on a char boundary.
+fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Replace each copy of `secret` in `text`. A short secret is not searched.
+fn redact(text: &str, secret: Option<&str>) -> String {
+    match secret {
+        Some(k) if k.len() >= 8 => text.replace(k, "[redacted]"),
+        _ => text.to_string(),
+    }
+}
+
+/// The client credential of a target, for log redaction.
+fn bearer_secret(headers: &HeaderMap) -> Option<String> {
+    let v = headers.get("authorization")?.to_str().ok()?;
+    let v = v.strip_prefix("Bearer ").unwrap_or(v).trim();
+    Some(v.to_string())
+}
+
+/// The code and message of a provider JSON error body
+/// (`{"error": {"code" | "type", "message"}}`). A code is kept only when it
+/// is a short word that is not a proxy code. Else: `upstream_error` and
+/// `upstream returned <status>`.
+fn provider_error(body: &[u8], status: u16, secret: Option<&str>) -> (String, String) {
+    let v: Option<Value> = serde_json::from_slice(body).ok();
+    let err = v.as_ref().and_then(|v| v.get("error"));
+    let word = |k: &str| err.and_then(|e| e.get(k)).and_then(Value::as_str);
+    let code = [word("code"), word("type")]
+        .into_iter()
+        .flatten()
+        .find(|c| {
+            (1..=64).contains(&c.len())
+                && c.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        })
+        .filter(|c| !PROXY_ERROR_CODES.contains(c))
+        .unwrap_or("upstream_error");
+    let message = match word("message") {
+        Some(m) => redact(truncate_utf8(m, MAX_ERROR_MESSAGE_BYTES), secret),
+        None => format!("upstream returned {status}"),
+    };
+    // A redaction can make the text longer than the cap.
+    let message = truncate_utf8(&message, MAX_ERROR_MESSAGE_BYTES).to_string();
+    (code.to_string(), message)
+}
+
+/// Map a non-2xx upstream reply to a bounded JSON error (S07). A 4xx or 5xx
+/// keeps its status and `retry-after`, because the client classifies the
+/// error by them (rate limit, billing, auth, context length). Any other
+/// status (a redirect) gets 502. The proxy reads at most
+/// `MAX_ERROR_BODY_BYTES` of the body, in at most `ERROR_BODY_READ_TIME`.
+async fn upstream_status_error(r: reqwest::Response, secret: Option<&str>) -> Response {
+    let upstream = r.status();
+    let status = if upstream.is_client_error() || upstream.is_server_error() {
+        upstream
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    let retry_after = r.headers().get("retry-after").cloned();
+    let body = read_capped(r, MAX_ERROR_BODY_BYTES, ERROR_BODY_READ_TIME).await;
+    let n = upstream.as_u16();
+    let (code, message) = provider_error(&body, n, secret);
+    let snippet = String::from_utf8_lossy(&body[..body.len().min(MAX_ERROR_LOG_BYTES)]);
+    eprintln!(
+        "delta-proxy: upstream returned {n} ({} body bytes read): {:?}",
+        body.len(),
+        redact(&snippet, secret)
+    );
+    let mut resp = json_response(
+        status,
+        json!({"error": {
+            "code": code,
+            "type": "upstream_error",
+            "message": message,
+            "upstream_status": n,
+        }}),
+    );
+    if let Some(v) = retry_after {
+        resp.headers_mut().insert("retry-after", v);
+    }
+    resp.headers_mut()
+        .insert("x-delta-proxy", HeaderValue::from_static("1"));
+    resp
+}
+
 /// Middleware: every route behind it needs a valid `X-Delta-Proxy-Key`.
 /// A failure logs nothing about the presented key.
 async fn require_proxy_key(
@@ -378,6 +509,7 @@ async fn passthrough(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
         Ok(t) => t,
         Err(r) => return r,
     };
+    let secret = bearer_secret(&target.headers);
     let res = app
         .http
         .post(&target.url)
@@ -386,7 +518,8 @@ async fn passthrough(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
         .send()
         .await;
     match res {
-        Ok(r) => stream_response(r),
+        Ok(r) if r.status().is_success() => stream_response(r),
+        Ok(r) => upstream_status_error(r, secret.as_deref()).await,
         Err(e) => upstream_send_error(e),
     }
 }
@@ -807,6 +940,7 @@ async fn delta(
     let body_str = serde_json::to_string(&Value::Object(body)).unwrap();
 
     // 4. Forward and stream, then commit.
+    let secret = bearer_secret(&target.headers);
     let res = app
         .http
         .post(&target.url)
@@ -823,11 +957,9 @@ async fn delta(
         }
     };
     if !r.status().is_success() {
-        let status = r.status();
-        let text = r.text().await.unwrap_or_default();
         release(&app, &sid).await;
         guard.disarm();
-        return (status, text).into_response();
+        return upstream_status_error(r, secret.as_deref()).await;
     }
 
     let app2 = app.clone();
@@ -2990,6 +3122,155 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         assert!(parse_delta_done(&r.text().await.unwrap()).is_some());
+    }
+
+    /// An upstream that answers each path with a fixed non-2xx reply:
+    /// `/s429`: 429, `retry-after: 7`, a JSON error with a provider code.
+    /// `/s400`: 400, a JSON error with a 4 KiB message.
+    /// `/s409`: 409 with the code of a proxy conflict.
+    /// `/s500`: 500 and a text body that never ends.
+    /// `/s302`: 302 to an internal address.
+    async fn spawn_error_upstream() -> String {
+        let app = Router::new().fallback(|uri: axum::http::Uri| async move {
+            let p = uri.path();
+            let json = |status: u16, body: Value| {
+                Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            };
+            if p.starts_with("/s429") {
+                let mut r = json(
+                    429,
+                    json!({"error": {"code": "insufficient_quota", "type": "x",
+                        "message": "You exceeded your current quota."}}),
+                );
+                r.headers_mut()
+                    .insert("retry-after", HeaderValue::from_static("7"));
+                r
+            } else if p.starts_with("/s400") {
+                let msg = format!("maximum context length {}", "y".repeat(4096));
+                json(
+                    400,
+                    json!({"error": {"code": "context_length_exceeded", "message": msg}}),
+                )
+            } else if p.starts_with("/s409") {
+                json(409, json!({"error": {"code": "prefix_mismatch"}}))
+            } else if p.starts_with("/s302") {
+                Response::builder()
+                    .status(302)
+                    .header("location", "http://10.0.0.1/")
+                    .body(Body::from("moved"))
+                    .unwrap()
+            } else {
+                let endless = futures_util::stream::repeat_with(|| {
+                    Ok::<Bytes, std::io::Error>(Bytes::from(vec![b'z'; 16 * 1024]))
+                });
+                Response::builder()
+                    .status(500)
+                    .header("content-type", "text/plain")
+                    .body(Body::from_stream(endless))
+                    .unwrap()
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn test_provider_error_code_message_and_redaction() {
+        let key = Some("sk-secret-123456");
+        let body = br#"{"error":{"code":null,"type":"invalid_request_error",
+            "message":"Incorrect API key provided: sk-secret-123456"}}"#;
+        let (code, msg) = provider_error(body, 401, key);
+        assert_eq!(code, "invalid_request_error");
+        assert_eq!(msg, "Incorrect API key provided: [redacted]");
+        // Not JSON, a code with spaces, a proxy code: the fixed reply.
+        for body in [
+            &b"<html>bad gateway</html>"[..],
+            br#"{"error":{"code":"has space"}}"#,
+            br#"{"error":{"code":"turn_in_flight"}}"#,
+        ] {
+            let (code, msg) = provider_error(body, 503, None);
+            assert_eq!(code, "upstream_error");
+            assert_eq!(msg, "upstream returned 503");
+        }
+        // A multi-byte message is cut on a char boundary.
+        let long = json!({"error": {"message": "\u{e9}".repeat(2000)}}).to_string();
+        let (_, msg) = provider_error(long.as_bytes(), 400, None);
+        assert!(msg.len() <= MAX_ERROR_MESSAGE_BYTES && msg.len() >= 1022);
+    }
+
+    #[tokio::test]
+    async fn test_http_upstream_non_2xx_is_bounded_and_keeps_the_contract() {
+        let up = spawn_error_upstream().await;
+        let app = make_app(format!("{up}/v1/chat/completions"), DEFAULT_MEDIA_CAP_BYTES);
+        let base = spawn_proxy(app.clone()).await;
+        let client = test_client();
+        for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
+            let send = |upstream: &str, sid: &str| {
+                client
+                    .post(format!("{base}{path}"))
+                    .header("x-delta-upstream", format!("{up}/{upstream}"))
+                    .json(&delta_body(sid, "t1"))
+                    .send()
+            };
+            // An endless error body: the reply comes fast and is small.
+            let (status, text) = tokio::time::timeout(Duration::from_secs(5), async {
+                let r = send("s500", "s-500").await.unwrap();
+                (r.status(), r.text().await.unwrap_or_default())
+            })
+            .await
+            .expect("the proxy must not read or stream the whole error body");
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["error"]["code"], "upstream_error", "{path}: {v}");
+            assert_eq!(v["error"]["type"], "upstream_error", "{path}: {v}");
+            assert_eq!(v["error"]["message"], "upstream returned 500", "{path}");
+            assert_eq!(v["error"]["upstream_status"], 500, "{path}");
+
+            // 429: status, retry-after and the provider code and message.
+            let r = send("s429", "s-429").await.unwrap();
+            assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+            assert_eq!(r.headers().get("retry-after").unwrap(), "7", "{path}");
+            let v: Value = r.json().await.unwrap();
+            assert_eq!(v["error"]["code"], "insufficient_quota", "{path}: {v}");
+            assert_eq!(v["error"]["type"], "upstream_error", "{path}: {v}");
+            assert_eq!(v["error"]["message"], "You exceeded your current quota.");
+            assert_eq!(v["error"]["upstream_status"], 429);
+
+            // 400: the provider message is cut to 1 KiB.
+            let r = send("s400", "s-400").await.unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{path}");
+            let v: Value = r.json().await.unwrap();
+            assert_eq!(v["error"]["code"], "context_length_exceeded", "{path}");
+            let msg = v["error"]["message"].as_str().unwrap();
+            assert!(msg.starts_with("maximum context length"), "{path}: {msg}");
+            assert!(msg.len() <= 1024, "{path}: {} bytes", msg.len());
+
+            // A provider code that is a proxy conflict code is replaced.
+            let r = send("s409", "s-409").await.unwrap();
+            assert_eq!(r.status(), StatusCode::CONFLICT, "{path}");
+            let v: Value = r.json().await.unwrap();
+            assert_eq!(v["error"]["code"], "upstream_error", "{path}: {v}");
+            assert_eq!(v["error"]["upstream_status"], 409);
+
+            // A redirect is not an error status the client can use: 502.
+            let r = send("s302", "s-302").await.unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_GATEWAY, "{path}");
+            assert!(r.headers().get("location").is_none(), "{path}");
+            let v: Value = r.json().await.unwrap();
+            assert_eq!(v["error"]["code"], "upstream_error", "{path}: {v}");
+            assert_eq!(v["error"]["upstream_status"], 302);
+        }
+        let s = app.sessions.lock().await;
+        assert_eq!(s.len(), 5, "one session per delta turn");
+        assert!(s.values().all(|s| !s.in_flight && s.messages.is_empty()));
     }
 
     #[tokio::test]
