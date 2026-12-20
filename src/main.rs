@@ -974,6 +974,11 @@ async fn delta(
         let mut usage: Option<Value> = None;
         let mut acc = AssistantAccumulator::default();
         let mut stream_ok = true;
+        // True when a failure already cleared `in_flight`. A failed stream
+        // clears it before the error event, so a retry right after the event
+        // does not get 409 turn_in_flight. After that, a new turn can own
+        // the flag, so the end of this task must not clear it again.
+        let mut released = false;
         let mut trailing_newlines: u8 = 2;
         let mut total_bytes: usize = 0;
         let max_response_bytes = app2.cfg.max_response_bytes;
@@ -999,6 +1004,9 @@ async fn delta(
                         "upstream_error"
                     };
                     eprintln!("delta-proxy: upstream stream {code}: {:?}", e.without_url());
+                    release(&app2, &sid).await;
+                    released = true;
+                    guard.disarm();
                     fail_stream(&tx, trailing_newlines, code).await;
                     break;
                 }
@@ -1015,6 +1023,9 @@ async fn delta(
             if let Some(code) = over {
                 stream_ok = false;
                 eprintln!("delta-proxy: upstream stream {code}: reply breaks a cap");
+                release(&app2, &sid).await;
+                released = true;
+                guard.disarm();
                 fail_stream(&tx, trailing_newlines, code).await;
                 break;
             }
@@ -1030,6 +1041,9 @@ async fn delta(
             if let Err(code) = apply_sse_line(&line, &mut usage, &mut acc) {
                 stream_ok = false;
                 eprintln!("delta-proxy: upstream stream {code}: reply breaks a cap");
+                release(&app2, &sid).await;
+                released = true;
+                guard.disarm();
                 fail_stream(&tx, trailing_newlines, "upstream_error").await;
             }
         }
@@ -1060,8 +1074,10 @@ async fn delta(
                     None
                 }
             } else {
-                if let Some(s) = sessions.get_mut(&sid) {
-                    s.in_flight = false;
+                if !released {
+                    if let Some(s) = sessions.get_mut(&sid) {
+                        s.in_flight = false;
+                    }
                 }
                 None
             };
@@ -2976,6 +2992,52 @@ mod tests {
         assert!(out.is_err(), "the stream must end with an error");
         assert_eq!(sse_error_codes(text), ["upstream_timeout"], "{text}");
         assert_no_commit(&app, "s-idle").await;
+    }
+
+    #[tokio::test]
+    async fn test_http_retry_right_after_a_failed_stream_is_not_in_flight() {
+        let up = spawn_slow_upstream(CHUNK, CHUNK, None).await;
+        let mut cfg = test_config(up);
+        cfg.upstream_idle_timeout = Duration::from_millis(200);
+        let app = app_from(cfg);
+        let base = spawn_proxy(app.clone()).await;
+        let client = test_client();
+        let url = format!("{base}/v1/delta/chat/completions");
+        let r = client
+            .post(&url)
+            .json(&delta_body("s-retry", "t1"))
+            .send()
+            .await
+            .unwrap();
+        // Read until the SSE error event, then retry at once.
+        let mut s = r.bytes_stream();
+        let mut text = String::new();
+        let saw_event = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(b)) = s.next().await {
+                text.push_str(&String::from_utf8_lossy(&b));
+                if !sse_error_codes(&text).is_empty() {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(saw_event, "no SSE error event: {text}");
+        let r2 = client
+            .post(&url)
+            .json(&delta_body("s-retry", "t1-retry"))
+            .send()
+            .await
+            .unwrap();
+        let status = r2.status();
+        let body = if status == StatusCode::OK {
+            String::new()
+        } else {
+            r2.text().await.unwrap()
+        };
+        assert_eq!(status, StatusCode::OK, "retry got {status}: {body}");
+        drop(s);
     }
 
     #[tokio::test]
