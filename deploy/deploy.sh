@@ -79,7 +79,10 @@ domain="user/$uid"
 
 step "render $plist"
 # launchd opens the log file before the binary starts, so the dir must exist.
-(umask 077 && mkdir -p "$HOME/.minimal-agent/delta-proxy/logs")
+# The plist sets Umask 077 for new files. chmod also fixes an older log.
+log=$(plutil -extract StandardOutPath raw "$template" | sed -e "s|__HOME__|$HOME|g")
+(umask 077 && mkdir -p "$(dirname "$log")" && touch "$log")
+chmod 600 "$log"
 mkdir -p "$(dirname "$plist")"
 sed -e "s|DELTA_PROXY_DIR|$dir|g" -e "s|__HOME__|$HOME|g" "$template" > "$plist.new"
 plutil -lint -s "$plist.new"

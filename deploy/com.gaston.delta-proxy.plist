@@ -26,6 +26,8 @@
 	</array>
 	<key>ProcessType</key>
 	<string>Interactive</string>
+	<key>Umask</key>
+	<integer>63</integer>
 	<key>StandardOutPath</key>
 	<string>__HOME__/.minimal-agent/delta-proxy/logs/delta-proxy.log</string>
 	<key>StandardErrorPath</key>

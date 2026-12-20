@@ -90,6 +90,7 @@ curl -s http://127.0.0.1:8787/healthz
 | `KeepAlive` | `true` | launchd starts the proxy again after it exits, also after `kill -9`. |
 | `LimitLoadToSessionType` | `Aqua`, `Background` | A Mac with no GUI login (a headless server, SSH only) has only the `Background` session. Without this key, `launchctl bootstrap user/<uid>` fails with `5: Input/output error`. |
 | `ProcessType` | `Interactive` | Without it, launchd runs the job at scheduler priority 20. With it, the priority is 31, the same as a process started from a shell. |
+| `Umask` | `63` (octal `077`) | launchd makes the log file with this umask, so the log is `0600`. `deploy.sh` also runs `chmod 600` on an older log. |
 
 1. To restart after a new build: `launchctl kickstart -k user/$(id -u)/com.gaston.delta-proxy`.
 2. To change the plist: `launchctl bootout user/$(id -u)/com.gaston.delta-proxy`, edit, then `launchctl bootstrap` again.
