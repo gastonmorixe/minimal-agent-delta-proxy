@@ -10,7 +10,7 @@
 //! - `POST /v1/chat/completions`: plain passthrough to the upstream.
 //! - `POST /v1/delta/chat/completions`: delta envelope (see RESEARCH.md).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,7 +51,6 @@ struct App {
 
 #[derive(Clone)]
 struct MediaEntry {
-    mime: String,
     data_url: String,
     bytes: usize,
     last_used: Instant,
@@ -62,6 +61,45 @@ struct Session {
     prefix_hash: String,
     last_used: Instant,
     in_flight: bool,
+}
+
+/// RAII guard that ensures `Session.in_flight` is cleared if a handler or
+/// spawned streaming task is cancelled or panics before normal completion.
+struct InFlightGuard {
+    app: Arc<App>,
+    sid: String,
+    active: bool,
+}
+
+impl InFlightGuard {
+    fn new(app: Arc<App>, sid: String) -> Self {
+        Self { app, sid, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Ok(mut sessions) = self.app.sessions.try_lock() {
+            if let Some(s) = sessions.get_mut(&self.sid) {
+                s.in_flight = false;
+            }
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let app = self.app.clone();
+            let sid = self.sid.clone();
+            handle.spawn(async move {
+                release(&app, &sid).await;
+            });
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -75,6 +113,7 @@ struct DeltaRequest {
     prefix_hash: String,
     #[serde(default)]
     prefix_len: usize,
+    #[allow(dead_code)]
     #[serde(default)]
     replace_from: Option<usize>,
     #[serde(default)]
@@ -248,6 +287,24 @@ fn conflict(code: &str, session: Option<&Session>) -> Response {
     (StatusCode::CONFLICT, axum::Json(body)).into_response()
 }
 
+fn collect_image_ref_hashes(messages: &[Value]) -> HashSet<String> {
+    let mut hashes = HashSet::new();
+    for m in messages {
+        if let Some(content) = m.get("content").and_then(|c| c.as_array()) {
+            for part in content {
+                if part.get("type").and_then(|t| t.as_str()) == Some("image_ref") {
+                    if let Some(hash) = part.get("sha256").and_then(|h| h.as_str()) {
+                        if !hash.is_empty() {
+                            hashes.insert(hash.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hashes
+}
+
 fn expand_refs(messages: &[Value], media: &HashMap<String, MediaEntry>) -> Result<Vec<Value>, String> {
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
@@ -258,17 +315,153 @@ fn expand_refs(messages: &[Value], media: &HashMap<String, MediaEntry>) -> Resul
                     let hash = part
                         .get("sha256")
                         .and_then(|h| h.as_str())
+                        .filter(|h| !h.is_empty())
                         .ok_or("image_ref without sha256")?;
                     let entry = media
                         .get(hash)
+                        .or_else(|| media.get(&hash.to_ascii_lowercase()))
                         .ok_or_else(|| format!("media_missing: {hash}"))?;
-                    *part = json!({"type": "image_url", "image_url": {"url": entry.data_url}});
+                    let mut img = serde_json::Map::new();
+                    img.insert("url".into(), json!(entry.data_url));
+                    if let Some(detail) = part.get("detail").and_then(|d| d.as_str()) {
+                        img.insert("detail".into(), json!(detail));
+                    }
+                    *part = json!({"type": "image_url", "image_url": Value::Object(img)});
                 }
             }
         }
         out.push(m);
     }
     Ok(out)
+}
+
+#[derive(Default)]
+struct AssistantAccumulator {
+    role: Option<String>,
+    assistant: Option<Value>,
+}
+
+impl AssistantAccumulator {
+    fn ensure_assistant(&mut self) -> &mut Value {
+        let role = self.role.as_deref().unwrap_or("assistant");
+        self.assistant
+            .get_or_insert_with(|| json!({"role": role, "content": ""}))
+    }
+
+    fn apply_delta(&mut self, delta: &Value) {
+        if let Some(role) = delta
+            .get("role")
+            .and_then(|r| r.as_str())
+            .filter(|r| !r.is_empty())
+        {
+            self.role = Some(role.to_string());
+            if let Some(a) = self.assistant.as_mut() {
+                a["role"] = json!(role);
+            }
+        }
+        if let Some(c) = delta
+            .get("content")
+            .and_then(|c| c.as_str())
+            .filter(|c| !c.is_empty())
+        {
+            let a = self.ensure_assistant();
+            let cur = a["content"].as_str().unwrap_or("").to_string();
+            a["content"] = json!(format!("{cur}{c}"));
+        }
+        if let Some(rc) = delta
+            .get("reasoning_content")
+            .and_then(|r| r.as_str())
+            .filter(|r| !r.is_empty())
+        {
+            let a = self.ensure_assistant();
+            let cur = a
+                .get("reasoning_content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            a["reasoning_content"] = json!(format!("{cur}{rc}"));
+        }
+        if let Some(calls) = delta
+            .get("tool_calls")
+            .and_then(|t| t.as_array())
+            .filter(|a| !a.is_empty())
+        {
+            let a = self.ensure_assistant();
+            let arr = a
+                .as_object_mut()
+                .unwrap()
+                .entry("tool_calls")
+                .or_insert_with(|| json!([]));
+            if let Some(arr) = arr.as_array_mut() {
+                for call in calls {
+                    let idx = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                    while arr.len() <= idx {
+                        arr.push(json!({"id":"","type":"function","function":{"name":"","arguments":""}}));
+                    }
+                    if let Some(id) = call
+                        .get("id")
+                        .and_then(|i| i.as_str())
+                        .filter(|id| !id.is_empty())
+                    {
+                        arr[idx]["id"] = json!(id);
+                    }
+                    if let Some(ty) = call
+                        .get("type")
+                        .and_then(|t| t.as_str())
+                        .filter(|ty| !ty.is_empty())
+                    {
+                        arr[idx]["type"] = json!(ty);
+                    }
+                    if let Some(name) = call
+                        .pointer("/function/name")
+                        .and_then(|n| n.as_str())
+                        .filter(|n| !n.is_empty())
+                    {
+                        let cur = arr[idx]["function"]["name"].as_str().unwrap_or("").to_string();
+                        arr[idx]["function"]["name"] = json!(format!("{cur}{name}"));
+                    }
+                    if let Some(args) = call
+                        .pointer("/function/arguments")
+                        .and_then(|n| n.as_str())
+                        .filter(|a| !a.is_empty())
+                    {
+                        let cur = arr[idx]["function"]["arguments"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        arr[idx]["function"]["arguments"] = json!(format!("{cur}{args}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn into_message(self) -> Option<Value> {
+        self.assistant
+    }
+}
+
+fn apply_sse_line(line: &str, usage: &mut Option<Value>, acc: &mut AssistantAccumulator) {
+    if let Some(data) = line.trim().strip_prefix("data:") {
+        let data = data.trim();
+        if data == "[DONE]" {
+            return;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(data) {
+            if let Some(u) = v.get("usage") {
+                if !u.is_null() {
+                    *usage = Some(u.clone());
+                }
+            }
+            if let Some(delta) = v
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|choice| choice.get("delta"))
+            {
+                acc.apply_delta(delta);
+            }
+        }
+    }
 }
 
 async fn delta(
@@ -286,29 +479,55 @@ async fn delta(
     let session_ttl = ttl_header(&headers, "x-delta-session-ttl", app.cfg.session_ttl);
     let media_ttl = ttl_header(&headers, "x-delta-media-ttl", app.cfg.media_ttl);
 
-    // 1. Put new media into the cache.
+    // 1. Validate new media outside the lock, then update the cache and look up
+    //    only the hashes referenced by this request.
+    let mut validated_media: Vec<(String, String)> = Vec::with_capacity(req.media.len());
+    for m in &req.media {
+        let raw = match base64::engine::general_purpose::STANDARD.decode(&m.data_b64) {
+            Ok(r) => r,
+            Err(_) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": {"code": "bad_envelope", "message": "bad base64"}}),
+                );
+            }
+        };
+        let actual_sha = sha256_hex(&raw);
+        if actual_sha != m.sha256.to_ascii_lowercase() {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": {"code": "bad_envelope", "message": "media sha256 mismatch"}}),
+            );
+        }
+        let data_url = format!("data:{};base64,{}", m.media_type, m.data_b64);
+        validated_media.push((actual_sha, data_url));
+    }
+
+    let referenced_hashes = collect_image_ref_hashes(&req.messages);
+    let mut referenced_media: HashMap<String, MediaEntry> =
+        HashMap::with_capacity(referenced_hashes.len());
     {
         let mut media = app.media.lock().await;
-        for m in &req.media {
-            let _raw = match base64::engine::general_purpose::STANDARD.decode(&m.data_b64) {
-                Ok(r) => r,
-                Err(_) => {
-                    return json_response(StatusCode::BAD_REQUEST, json!({"error": {"code": "bad_envelope", "message": "bad base64"}}));
-                }
-            };
-            let data_url = format!("data:{};base64,{}", m.media_type, m.data_b64);
+        let now = Instant::now();
+        for (sha, data_url) in validated_media {
             media.insert(
-                m.sha256.clone(),
+                sha,
                 MediaEntry {
-                    mime: m.media_type.clone(),
                     bytes: data_url.len(),
                     data_url,
-                    last_used: Instant::now(),
+                    last_used: now,
                 },
             );
         }
-        // Evict expired, then LRU, until under cap.
+        // Evict expired first so expired entries are not resurrected on hit.
         media.retain(|_, e| !now_expired(e.last_used, media_ttl));
+        // Refresh last_used on referenced hits before LRU cap eviction.
+        for hash in &referenced_hashes {
+            if let Some(entry) = media.get_mut(hash) {
+                entry.last_used = now;
+            }
+        }
+        // Evict LRU until under cap.
         let mut total: usize = media.values().map(|e| e.bytes).sum();
         while total > app.cfg.media_cap_bytes && !media.is_empty() {
             let oldest = media
@@ -321,65 +540,73 @@ async fn delta(
                 }
             }
         }
+        // Copy only the entries referenced by this request.
+        for hash in &referenced_hashes {
+            if let Some(entry) = media.get_mut(hash) {
+                entry.last_used = Instant::now();
+                referenced_media.insert(hash.clone(), entry.clone());
+            }
+        }
     }
 
     // 2. Check the session and build the full message list.
     let full: Vec<Value>;
-    let mut session_guard = app.sessions.lock().await;
-    session_guard.retain(|_, s| !now_expired(s.last_used, session_ttl) || s.in_flight);
-    let media_snapshot: HashMap<String, MediaEntry> = app.media.lock().await.clone();
+    let mut guard = {
+        let mut session_guard = app.sessions.lock().await;
+        session_guard.retain(|_, s| !now_expired(s.last_used, session_ttl) || s.in_flight);
 
-    match session_guard.get_mut(&req.session_id) {
-        Some(s) if !req.prefix_hash.is_empty() || req.prefix_len > 0 => {
-            if s.in_flight {
-                return conflict("turn_in_flight", Some(s));
+        match session_guard.get_mut(&req.session_id) {
+            Some(s) if !req.prefix_hash.is_empty() || req.prefix_len > 0 => {
+                if s.in_flight {
+                    return conflict("turn_in_flight", Some(s));
+                }
+                let stored_hash = prefix_hash(&s.messages[..req.prefix_len.min(s.messages.len())]);
+                if req.prefix_len > s.messages.len() || stored_hash != req.prefix_hash {
+                    return conflict("prefix_mismatch", Some(s));
+                }
+                let mut base = s.messages[..req.prefix_len].to_vec();
+                let tail = match expand_refs(&req.messages, &referenced_media) {
+                    Ok(t) => t,
+                    Err(e) => return json_response(StatusCode::UNPROCESSABLE_ENTITY, json!({"error": {"code": "media_missing", "message": e}})),
+                };
+                base.extend(tail);
+                full = base;
+                s.in_flight = true;
             }
-            let stored_hash = prefix_hash(&s.messages[..req.prefix_len.min(s.messages.len())]);
-            if req.prefix_len > s.messages.len() || stored_hash != req.prefix_hash {
-                return conflict("prefix_mismatch", Some(s));
+            Some(s) => {
+                // No prefix given: replace the whole session.
+                if s.in_flight {
+                    return conflict("turn_in_flight", Some(s));
+                }
+                let tail = match expand_refs(&req.messages, &referenced_media) {
+                    Ok(t) => t,
+                    Err(e) => return json_response(StatusCode::UNPROCESSABLE_ENTITY, json!({"error": {"code": "media_missing", "message": e}})),
+                };
+                full = tail;
+                s.in_flight = true;
             }
-            let mut base = s.messages[..req.prefix_len].to_vec();
-            let tail = match expand_refs(&req.messages, &media_snapshot) {
-                Ok(t) => t,
-                Err(e) => return json_response(StatusCode::UNPROCESSABLE_ENTITY, json!({"error": {"code": "media_missing", "message": e}})),
-            };
-            base.extend(tail);
-            full = base;
-            s.in_flight = true;
+            None => {
+                if req.prefix_len > 0 || !req.prefix_hash.is_empty() {
+                    return conflict("session_unknown", None);
+                }
+                let tail = match expand_refs(&req.messages, &referenced_media) {
+                    Ok(t) => t,
+                    Err(e) => return json_response(StatusCode::UNPROCESSABLE_ENTITY, json!({"error": {"code": "media_missing", "message": e}})),
+                };
+                session_guard.insert(
+                    req.session_id.clone(),
+                    Session {
+                        messages: Vec::new(),
+                        prefix_hash: String::new(),
+                        last_used: Instant::now(),
+                        in_flight: true,
+                    },
+                );
+                full = tail;
+            }
         }
-        Some(s) => {
-            // No prefix given: replace the whole session.
-            if s.in_flight {
-                return conflict("turn_in_flight", Some(s));
-            }
-            let tail = match expand_refs(&req.messages, &media_snapshot) {
-                Ok(t) => t,
-                Err(e) => return json_response(StatusCode::UNPROCESSABLE_ENTITY, json!({"error": {"code": "media_missing", "message": e}})),
-            };
-            full = tail;
-            s.in_flight = true;
-        }
-        None => {
-            if req.prefix_len > 0 || !req.prefix_hash.is_empty() {
-                return conflict("session_unknown", None);
-            }
-            let tail = match expand_refs(&req.messages, &media_snapshot) {
-                Ok(t) => t,
-                Err(e) => return json_response(StatusCode::UNPROCESSABLE_ENTITY, json!({"error": {"code": "media_missing", "message": e}})),
-            };
-            session_guard.insert(
-                req.session_id.clone(),
-                Session {
-                    messages: Vec::new(),
-                    prefix_hash: String::new(),
-                    last_used: Instant::now(),
-                    in_flight: true,
-                },
-            );
-            full = tail;
-        }
-    }
-    drop(session_guard);
+        InFlightGuard::new(app.clone(), req.session_id.clone())
+    };
 
     // 3. Build the upstream body.
     let mut body = serde_json::Map::new();
@@ -405,6 +632,7 @@ async fn delta(
         Ok(r) => r,
         Err(e) => {
             release(&app, &req.session_id).await;
+            guard.disarm();
             return json_response(StatusCode::BAD_GATEWAY, json!({"error": {"message": format!("upstream: {e}"), "type": "upstream_error"}}));
         }
     };
@@ -412,6 +640,7 @@ async fn delta(
         let status = r.status();
         let text = r.text().await.unwrap_or_default();
         release(&app, &req.session_id).await;
+        guard.disarm();
         return (status, text).into_response();
     }
 
@@ -422,96 +651,106 @@ async fn delta(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
 
     tokio::spawn(async move {
+        let mut guard = guard;
         let mut buf: Vec<u8> = Vec::new();
         let mut s = stream;
         let mut usage: Option<Value> = None;
-        let mut assistant: Option<Value> = None;
-        while let Some(chunk) = s.next().await {
+        let mut acc = AssistantAccumulator::default();
+        let mut stream_ok = true;
+        let mut trailing_newlines: u8 = 2;
+        loop {
+            let next_item = tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    stream_ok = false;
+                    break;
+                }
+                item = s.next() => item,
+            };
+            let Some(chunk) = next_item else {
+                break;
+            };
             match chunk {
                 Ok(bytes) => {
+                    if !bytes.is_empty() {
+                        let mut nl = 0u8;
+                        let mut saw_content = false;
+                        for &b in bytes.iter().rev() {
+                            if b == b'\n' {
+                                nl = nl.saturating_add(1).min(2);
+                            } else if b != b'\r' {
+                                saw_content = true;
+                                break;
+                            }
+                        }
+                        trailing_newlines = if saw_content {
+                            nl
+                        } else {
+                            trailing_newlines.saturating_add(nl).min(2)
+                        };
+                    }
                     buf.extend_from_slice(&bytes);
                     // Scan complete SSE lines for usage and the assistant message.
                     while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
                         let line: Vec<u8> = buf.drain(..=pos).collect();
                         let line = String::from_utf8_lossy(&line);
-                        if let Some(data) = line.trim().strip_prefix("data:") {
-                            let data = data.trim();
-                            if data == "[DONE]" {
-                                continue;
-                            }
-                            if let Ok(v) = serde_json::from_str::<Value>(data) {
-                                if let Some(u) = v.get("usage") {
-                                    if !u.is_null() {
-                                        usage = Some(u.clone());
-                                    }
-                                }
-                                if let Some(choice) = v.get("choices").and_then(|c| c.get(0)) {
-                                    if let Some(delta) = choice.get("delta") {
-                                        let role = delta.get("role").and_then(|r| r.as_str());
-                                        let content = delta.get("content").and_then(|c| c.as_str());
-                                        let tc = delta.get("tool_calls");
-                                        let a = assistant.get_or_insert_with(|| json!({"role": "assistant", "content": ""}));
-                                        if let Some(role) = role {
-                                            a["role"] = json!(role);
-                                        }
-                                        if let Some(c) = content {
-                                            let cur = a["content"].as_str().unwrap_or("").to_string();
-                                            a["content"] = json!(format!("{cur}{c}"));
-                                        }
-                                        if let Some(tc) = tc {
-                                            let arr = a.as_object_mut().unwrap().entry("tool_calls").or_insert_with(|| json!([]));
-                                            if let Some(arr) = arr.as_array_mut() {
-                                                for call in tc.as_array().cloned().unwrap_or_default() {
-                                                    let idx = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                                                    while arr.len() <= idx {
-                                                        arr.push(json!({"id":"","type":"function","function":{"name":"","arguments":""}}));
-                                                    }
-                                                    if let Some(id) = call.get("id").and_then(|i| i.as_str()) {
-                                                        arr[idx]["id"] = json!(id);
-                                                    }
-                                                    if let Some(name) = call.pointer("/function/name").and_then(|n| n.as_str()) {
-                                                        arr[idx]["function"]["name"] = json!(name);
-                                                    }
-                                                    if let Some(args) = call.pointer("/function/arguments").and_then(|n| n.as_str()) {
-                                                        let cur = arr[idx]["function"]["arguments"].as_str().unwrap_or("").to_string();
-                                                        arr[idx]["function"]["arguments"] = json!(format!("{cur}{args}"));
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        apply_sse_line(&line, &mut usage, &mut acc);
                     }
                     if tx.send(Ok(bytes)).await.is_err() {
+                        stream_ok = false;
                         break;
                     }
                 }
                 Err(e) => {
+                    stream_ok = false;
                     let _ = tx.send(Err(std::io::Error::other(e))).await;
                     break;
                 }
             }
         }
-        // Commit the session and send the delta.done event.
-        let mut sessions = app2.sessions.lock().await;
-        if let Some(s) = sessions.get_mut(&sid) {
-            s.messages = full;
-            if let Some(a) = assistant {
-                s.messages.push(a);
-            }
-            s.prefix_hash = prefix_hash(&s.messages);
-            s.last_used = Instant::now();
-            s.in_flight = false;
-            let done = DeltaDone {
-                kind: "delta.done",
-                turn_id,
-                prefix_hash: s.prefix_hash.clone(),
-                prefix_len: s.messages.len(),
-                usage,
+        if stream_ok && !buf.is_empty() {
+            let line = String::from_utf8_lossy(&buf);
+            apply_sse_line(&line, &mut usage, &mut acc);
+        }
+
+        let done_line = {
+            let mut sessions = app2.sessions.lock().await;
+            let result = if stream_ok {
+                if let Some(s) = sessions.get_mut(&sid) {
+                    s.messages = full;
+                    if let Some(a) = acc.into_message() {
+                        s.messages.push(a);
+                    }
+                    s.prefix_hash = prefix_hash(&s.messages);
+                    s.last_used = Instant::now();
+                    s.in_flight = false;
+                    let done = DeltaDone {
+                        kind: "delta.done",
+                        turn_id,
+                        prefix_hash: s.prefix_hash.clone(),
+                        prefix_len: s.messages.len(),
+                        usage,
+                    };
+                    let sep = match trailing_newlines {
+                        0 => "\n\n",
+                        1 => "\n",
+                        _ => "",
+                    };
+                    Some(format!("{sep}data: {}\n\n", serde_json::to_string(&done).unwrap()))
+                } else {
+                    None
+                }
+            } else {
+                if let Some(s) = sessions.get_mut(&sid) {
+                    s.in_flight = false;
+                }
+                None
             };
-            let line = format!("data: {}\n\n", serde_json::to_string(&done).unwrap());
+            guard.disarm();
+            result
+        };
+
+        if let Some(line) = done_line {
             let _ = tx.send(Ok(Bytes::from(line))).await;
         }
     });
@@ -532,6 +771,17 @@ async fn release(app: &Arc<App>, sid: &str) {
     if let Some(s) = sessions.get_mut(sid) {
         s.in_flight = false;
     }
+}
+
+fn build_router(app: Arc<App>) -> Router {
+    let max_body = app.cfg.max_body_mb * 1024 * 1024;
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/v1/chat/completions", post(passthrough))
+        .route("/v1/delta/chat/completions", post(delta))
+        .layer(axum::extract::DefaultBodyLimit::max(max_body))
+        .layer(tower_http::decompression::RequestDecompressionLayer::new())
+        .with_state(app)
 }
 
 #[tokio::main]
@@ -557,16 +807,1116 @@ async fn main() {
         media: Mutex::new(HashMap::new()),
     });
 
-    let router = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/v1/chat/completions", post(passthrough))
-        .route("/v1/delta/chat/completions", post(delta))
-        .layer(axum::extract::DefaultBodyLimit::max(app.cfg.max_body_mb * 1024 * 1024))
-        .layer(tower_http::decompression::RequestDecompressionLayer::new())
-        .with_state(app);
+    let router = build_router(app);
 
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
     eprintln!("delta-proxy listening on http://{addr}");
     axum::serve(listener, router).await.expect("serve");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn make_app(upstream_url: String, media_cap_bytes: usize) -> Arc<App> {
+        Arc::new(App {
+            cfg: Config {
+                upstream_url,
+                upstream_key: None,
+                max_body_mb: 16,
+                session_ttl: DEFAULT_SESSION_TTL,
+                media_ttl: DEFAULT_MEDIA_TTL,
+                media_cap_bytes,
+            },
+            http: reqwest::Client::new(),
+            sessions: Mutex::new(HashMap::new()),
+            media: Mutex::new(HashMap::new()),
+        })
+    }
+
+    async fn spawn_proxy(app: Arc<App>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(app);
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    async fn spawn_scripted_upstream(
+        responses: Vec<String>,
+    ) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let recorded: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = recorded.clone();
+        let idx = Arc::new(AtomicUsize::new(0));
+        let responses = Arc::new(responses);
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let rec = rec_clone.clone();
+                let idx = idx.clone();
+                let responses = responses.clone();
+                async move {
+                    rec.lock().await.push(body);
+                    let i = idx.fetch_add(1, Ordering::SeqCst);
+                    let sse = responses
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| "data: [DONE]\n\n".to_string());
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}/v1/chat/completions"), recorded)
+    }
+
+    fn parse_delta_done(sse_text: &str) -> Option<Value> {
+        let mut found = None;
+        for line in sse_text.lines() {
+            if let Some(data) = line.trim().strip_prefix("data:") {
+                let data = data.trim();
+                if data == "[DONE]" {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(data) {
+                    if v.get("type").and_then(|t| t.as_str()) == Some("delta.done") {
+                        found = Some(v);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn test_canonical_and_prefix_hash() {
+        let a = json!({"b": 1, "a": {"d": true, "c": [3, 2, 1]}});
+        let b = json!({"a": {"c": [3, 2, 1], "d": true}, "b": 1});
+        assert_eq!(canonical(&a), r#"{"a":{"c":[3,2,1],"d":true},"b":1}"#);
+        assert_eq!(canonical(&a), canonical(&b));
+
+        let raw = b"fake-png-bytes";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+        let expected_sha = sha256_hex(raw);
+        assert_eq!(expected_sha.len(), 64);
+        assert!(expected_sha.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+
+        let m_png = json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "describe"},
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}}
+            ]
+        });
+        let m_jpg_detail = json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "describe"},
+                {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}"), "detail": "high"}}
+            ]
+        });
+        let m_norm = json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "describe"},
+                {"type": "image", "sha256": expected_sha}
+            ]
+        });
+
+        let h1 = prefix_hash(&[m_png]);
+        let h2 = prefix_hash(&[m_jpg_detail]);
+        let h3 = prefix_hash(&[m_norm]);
+        assert_eq!(h1.len(), 64);
+        assert!(h1.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert_eq!(h1, h2);
+        assert_eq!(h1, h3);
+    }
+
+    #[test]
+    fn test_expand_refs() {
+        let raw = b"img-bytes";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+        let sha = sha256_hex(raw);
+        let data_url = format!("data:image/png;base64,{b64}");
+
+        let mut media = HashMap::new();
+        media.insert(
+            sha.clone(),
+            MediaEntry {
+                bytes: data_url.len(),
+                data_url: data_url.clone(),
+                last_used: Instant::now(),
+            },
+        );
+
+        // Valid ref without detail and with detail.
+        let msgs = vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "image_ref", "sha256": sha},
+                {"type": "image_ref", "sha256": sha, "detail": "low"}
+            ]
+        })];
+        let expanded = expand_refs(&msgs, &media).unwrap();
+        let parts = expanded[0]["content"].as_array().unwrap();
+        assert_eq!(parts[0], json!({"type": "image_url", "image_url": {"url": data_url}}));
+        assert_eq!(
+            parts[1],
+            json!({"type": "image_url", "image_url": {"url": data_url, "detail": "low"}})
+        );
+
+        // Missing sha256 field.
+        let missing_sha = vec![json!({
+            "role": "user",
+            "content": [{"type": "image_ref"}]
+        })];
+        let err = expand_refs(&missing_sha, &media).unwrap_err();
+        assert!(err.contains("image_ref without sha256"), "unexpected err: {err}");
+
+        // Unknown sha256.
+        let unknown_sha = vec![json!({
+            "role": "user",
+            "content": [{"type": "image_ref", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}]
+        })];
+        let err = expand_refs(&unknown_sha, &media).unwrap_err();
+        assert!(err.contains("media_missing"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn test_assistant_accumulator_edge_cases() {
+        // Keepalive + empty content + usage-only must not produce an assistant message.
+        let mut acc = AssistantAccumulator::default();
+        let mut usage = None;
+        apply_sse_line(r#"data: {"choices":[{"delta":{}}]}"#, &mut usage, &mut acc);
+        apply_sse_line(
+            r#"data: {"choices":[{"delta":{"role":"assistant","content":""}}]}"#,
+            &mut usage,
+            &mut acc,
+        );
+        apply_sse_line(
+            r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":0}}"#,
+            &mut usage,
+            &mut acc,
+        );
+        assert!(usage.is_some());
+        assert!(acc.into_message().is_none());
+
+        // Tool calls with subsequent empty id/name and chunked name/args.
+        let mut acc = AssistantAccumulator::default();
+        apply_sse_line(
+            r#"data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_","arguments":"{\"a\":"}}]}}]}"#,
+            &mut usage,
+            &mut acc,
+        );
+        apply_sse_line(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"file","arguments":"1}"}}]}}]}"#,
+            &mut usage,
+            &mut acc,
+        );
+        apply_sse_line(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"","arguments":""}}]}}]}"#,
+            &mut usage,
+            &mut acc,
+        );
+        let msg = acc.into_message().unwrap();
+        assert_eq!(msg["tool_calls"][0]["id"], "call_1");
+        assert_eq!(msg["tool_calls"][0]["function"]["name"], "read_file");
+        assert_eq!(msg["tool_calls"][0]["function"]["arguments"], r#"{"a":1}"#);
+    }
+
+    #[tokio::test]
+    async fn test_in_flight_guard_clears_on_drop() {
+        let app = make_app("http://127.0.0.1:1".into(), DEFAULT_MEDIA_CAP_BYTES);
+        app.sessions.lock().await.insert(
+            "s1".into(),
+            Session {
+                messages: vec![],
+                prefix_hash: String::new(),
+                last_used: Instant::now(),
+                in_flight: true,
+            },
+        );
+        {
+            let _guard = InFlightGuard::new(app.clone(), "s1".into());
+            // Dropped without disarm -> must clear in_flight.
+        }
+        assert!(!app.sessions.lock().await.get("s1").unwrap().in_flight);
+
+        // Disarmed guard must leave in_flight untouched.
+        app.sessions.lock().await.get_mut("s1").unwrap().in_flight = true;
+        {
+            let mut guard = InFlightGuard::new(app.clone(), "s1".into());
+            guard.disarm();
+        }
+        assert!(app.sessions.lock().await.get("s1").unwrap().in_flight);
+    }
+
+    #[tokio::test]
+    async fn test_http_turn1_media_upload_and_turn2_delta() {
+        let sse1 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"I see \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a cat.\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+        let sse2 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Second reply\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+        let (upstream_url, recorded) = spawn_scripted_upstream(vec![sse1, sse2]).await;
+        let app = make_app(upstream_url, DEFAULT_MEDIA_CAP_BYTES);
+        let base = spawn_proxy(app).await;
+        let client = reqwest::Client::new();
+
+        let raw = b"png-image-payload";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+        let sha = sha256_hex(raw);
+        let expected_data_url = format!("data:image/png;base64,{b64}");
+
+        // Turn 1: full request with media upload and image_ref with detail.
+        let r1 = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-media",
+                "turn_id": "t1",
+                "model": "test-model",
+                "media": [{
+                    "sha256": sha,
+                    "media_type": "image/png",
+                    "data_b64": b64
+                }],
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "what is this?"},
+                        {"type": "image_ref", "sha256": sha, "detail": "high"}
+                    ]
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let text1 = r1.text().await.unwrap();
+        let done1 = parse_delta_done(&text1).expect("delta.done on turn 1");
+        assert_eq!(done1["turn_id"], "t1");
+        assert_eq!(done1["prefix_len"], 2);
+        assert_eq!(done1["usage"]["prompt_tokens"], 12);
+        let hash1 = done1["prefix_hash"].as_str().unwrap().to_string();
+        assert_eq!(hash1.len(), 64);
+
+        // Turn 2: delta using prefix_hash/prefix_len from Turn 1.
+        let r2 = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-media",
+                "turn_id": "t2",
+                "model": "test-model",
+                "prefix_hash": hash1,
+                "prefix_len": 2,
+                "messages": [{"role": "user", "content": "tell me more"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let text2 = r2.text().await.unwrap();
+        let done2 = parse_delta_done(&text2).expect("delta.done on turn 2");
+        assert_eq!(done2["turn_id"], "t2");
+        assert_eq!(done2["prefix_len"], 4);
+
+        // Verify what upstream received on both turns.
+        let reqs = recorded.lock().await;
+        assert_eq!(reqs.len(), 2);
+        let up1_msgs = reqs[0]["messages"].as_array().unwrap();
+        assert_eq!(up1_msgs.len(), 1);
+        assert_eq!(
+            up1_msgs[0]["content"][1],
+            json!({"type": "image_url", "image_url": {"url": expected_data_url, "detail": "high"}})
+        );
+
+        let up2_msgs = reqs[1]["messages"].as_array().unwrap();
+        assert_eq!(up2_msgs.len(), 3);
+        assert_eq!(
+            up2_msgs[0]["content"][1],
+            json!({"type": "image_url", "image_url": {"url": expected_data_url, "detail": "high"}})
+        );
+        assert_eq!(up2_msgs[1], json!({"role": "assistant", "content": "I see a cat."}));
+        assert_eq!(up2_msgs[2], json!({"role": "user", "content": "tell me more"}));
+    }
+
+    #[tokio::test]
+    async fn test_http_tool_calls_streaming_preserves_id_and_name() {
+        let sse1 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_xyz\",\"type\":\"function\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"q\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\",\"arguments\":\"\\\"rust\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+        let sse2 = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n"
+            .to_string();
+        let (upstream_url, recorded) = spawn_scripted_upstream(vec![sse1, sse2]).await;
+        let app = make_app(upstream_url, DEFAULT_MEDIA_CAP_BYTES);
+        let base = spawn_proxy(app).await;
+        let client = reqwest::Client::new();
+
+        let r1 = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-tc",
+                "turn_id": "t1",
+                "model": "m",
+                "messages": [{"role": "user", "content": "find rust"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        let done1 = parse_delta_done(&r1.text().await.unwrap()).unwrap();
+        assert_eq!(done1["prefix_len"], 2);
+
+        let r2 = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-tc",
+                "turn_id": "t2",
+                "model": "m",
+                "prefix_hash": done1["prefix_hash"],
+                "prefix_len": 2,
+                "messages": [{"role": "tool", "tool_call_id": "call_xyz", "content": "ok"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let _ = r2.text().await.unwrap();
+
+        let reqs = recorded.lock().await;
+        let stored_assistant = &reqs[1]["messages"][1];
+        assert_eq!(stored_assistant["role"], "assistant");
+        assert_eq!(stored_assistant["tool_calls"][0]["id"], "call_xyz");
+        assert_eq!(stored_assistant["tool_calls"][0]["type"], "function");
+        assert_eq!(stored_assistant["tool_calls"][0]["function"]["name"], "search");
+        assert_eq!(
+            stored_assistant["tool_calls"][0]["function"]["arguments"],
+            r#"{"q":"rust"}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http_reasoning_content_and_no_empty_assistant() {
+        let sse_reasoning = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"think 1 \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think 2\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"final\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+        let sse_followup = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+            .to_string();
+        let sse_empty = concat!(
+            "data: {\"choices\":[{\"delta\":{}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":0}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+
+        let (upstream_url, recorded) =
+            spawn_scripted_upstream(vec![sse_reasoning, sse_followup, sse_empty]).await;
+        let app = make_app(upstream_url, DEFAULT_MEDIA_CAP_BYTES);
+        let base = spawn_proxy(app).await;
+        let client = reqwest::Client::new();
+
+        // Reasoning turn 1 -> turn 2 verifies stored reasoning_content.
+        let r1 = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-rc",
+                "turn_id": "t1",
+                "model": "m",
+                "messages": [{"role": "user", "content": "solve"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        let done1 = parse_delta_done(&r1.text().await.unwrap()).unwrap();
+        assert_eq!(done1["prefix_len"], 2);
+
+        let r2 = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-rc",
+                "turn_id": "t2",
+                "model": "m",
+                "prefix_hash": done1["prefix_hash"],
+                "prefix_len": 2,
+                "messages": [{"role": "user", "content": "next"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        let _ = r2.text().await.unwrap();
+
+        let reqs = recorded.lock().await;
+        assert_eq!(reqs[1]["messages"][1]["reasoning_content"], "think 1 think 2");
+        assert_eq!(reqs[1]["messages"][1]["content"], "final");
+        drop(reqs);
+
+        // Usage-only / keepalive stream must NOT push an empty assistant message.
+        let r3 = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-empty",
+                "turn_id": "t3",
+                "model": "m",
+                "messages": [{"role": "user", "content": "ping"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        let done3 = parse_delta_done(&r3.text().await.unwrap()).unwrap();
+        assert_eq!(done3["prefix_len"], 1);
+    }
+
+    #[tokio::test]
+    async fn test_http_upstream_mid_stream_error_no_commit_and_clears_in_flight() {
+        // Raw TCP upstream:
+        // req 0: normal complete SSE response
+        // req 1: declares Content-Length: 5000, sends partial SSE chunk, then drops connection
+        // req 2: normal complete SSE response
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_srv = count.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = count_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut req_buf).await;
+                    if n == 0 {
+                        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"turn1-ok\"}}]}\n\ndata: [DONE]\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if n == 1 {
+                        let partial = "data: {\"choices\":[{\"delta\":{\"content\":\"partial-corrupt\"}}]}\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n{}",
+                            partial
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.flush().await;
+                        // Close early -> client sees premature EOF error mid-stream.
+                        let _ = sock.shutdown().await;
+                    } else {
+                        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"turn2-recovered\"}}]}\n\ndata: [DONE]\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let app = make_app(format!("http://{addr}/v1/chat/completions"), DEFAULT_MEDIA_CAP_BYTES);
+        let base = spawn_proxy(app.clone()).await;
+        let client = reqwest::Client::new();
+
+        // Turn 1 succeeds.
+        let r1 = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-err",
+                "turn_id": "t1",
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        let done1 = parse_delta_done(&r1.text().await.unwrap()).unwrap();
+        let hash1 = done1["prefix_hash"].as_str().unwrap().to_string();
+        assert_eq!(done1["prefix_len"], 2);
+
+        // Turn 2 hits upstream mid-stream truncation error.
+        let r2 = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-err",
+                "turn_id": "t2",
+                "model": "m",
+                "prefix_hash": hash1,
+                "prefix_len": 2,
+                "messages": [{"role": "user", "content": "second"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        let mut s2 = r2.bytes_stream();
+        let mut saw_err = false;
+        let mut collected = String::new();
+        while let Some(item) = s2.next().await {
+            match item {
+                Ok(b) => collected.push_str(&String::from_utf8_lossy(&b)),
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_err, "expected stream error from truncated upstream");
+        assert!(parse_delta_done(&collected).is_none(), "must not emit delta.done on error");
+
+        // Give the background task a brief moment to release in_flight.
+        for _ in 0..50 {
+            if !app.sessions.lock().await.get("sess-err").unwrap().in_flight {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let sessions = app.sessions.lock().await;
+            let s = sessions.get("sess-err").unwrap();
+            assert!(!s.in_flight, "in_flight must be cleared after stream error");
+            assert_eq!(s.messages.len(), 2, "partial assistant must not be committed");
+            assert_eq!(s.prefix_hash, hash1, "prefix_hash must remain at Turn 1");
+        }
+
+        // Turn 2 retry with Turn 1 prefix succeeds cleanly.
+        let r3 = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-err",
+                "turn_id": "t2-retry",
+                "model": "m",
+                "prefix_hash": hash1,
+                "prefix_len": 2,
+                "messages": [{"role": "user", "content": "second"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        let done3 = parse_delta_done(&r3.text().await.unwrap()).unwrap();
+        assert_eq!(done3["prefix_len"], 4);
+    }
+
+    #[tokio::test]
+    async fn test_http_client_disconnect_mid_stream_clears_in_flight() {
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let stream = futures_util::stream::unfold(0usize, |n| async move {
+                    if n >= 200 {
+                        return None;
+                    }
+                    if n > 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    let chunk = format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"c{n}\"}}}}]}}\n\n"
+                    );
+                    Some((Ok::<Bytes, std::io::Error>(Bytes::from(chunk)), n + 1))
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }),
+        );
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(up_listener, upstream).await.unwrap();
+        });
+
+        let app = make_app(
+            format!("http://{up_addr}/v1/chat/completions"),
+            DEFAULT_MEDIA_CAP_BYTES,
+        );
+        let base = spawn_proxy(app.clone()).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-abort",
+                "turn_id": "t1",
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut s = resp.bytes_stream();
+        // Read first chunk, then drop stream to simulate client abort.
+        let first = s.next().await.unwrap().unwrap();
+        assert!(!first.is_empty());
+        drop(s);
+
+        let mut cleared = false;
+        for _ in 0..100 {
+            if let Some(sess) = app.sessions.lock().await.get("sess-abort") {
+                if !sess.in_flight {
+                    cleared = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(cleared, "in_flight must be cleared after client disconnect");
+        let sessions = app.sessions.lock().await;
+        let sess = sessions.get("sess-abort").unwrap();
+        assert!(sess.messages.is_empty(), "aborted turn must not commit messages");
+        assert!(sess.prefix_hash.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_http_error_statuses() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+            .to_string();
+        let (upstream_url, _) = spawn_scripted_upstream(vec![sse]).await;
+        let app = make_app(upstream_url, DEFAULT_MEDIA_CAP_BYTES);
+        let base = spawn_proxy(app).await;
+        let client = reqwest::Client::new();
+
+        // 409 session_unknown
+        let r = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "unknown-sess",
+                "prefix_hash": "deadbeef",
+                "prefix_len": 1,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "session_unknown");
+
+        // Create a real session first.
+        let r = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "real-sess",
+                "messages": [{"role": "user", "content": "hello"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let _ = r.text().await.unwrap();
+
+        // 409 prefix_mismatch
+        let r = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "real-sess",
+                "prefix_hash": "wronghash",
+                "prefix_len": 2,
+                "messages": [{"role": "user", "content": "next"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "prefix_mismatch");
+        assert_eq!(v["prefix_len"], 2);
+
+        // 422 media_missing (unknown sha256)
+        let r = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-422",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "image_ref", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "media_missing");
+
+        // 422 media_missing (missing sha256 field)
+        let r = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-422b",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "image_ref"}]
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "media_missing");
+
+        // 400 media sha256 mismatch
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"actual-bytes");
+        let r = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-400",
+                "media": [{
+                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                    "media_type": "image/png",
+                    "data_b64": b64
+                }],
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "bad_envelope");
+        assert_eq!(v["error"]["message"], "media sha256 mismatch");
+    }
+
+    #[tokio::test]
+    async fn test_http_media_last_used_refreshed_on_hit() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+            .to_string();
+        let (upstream_url, _) = spawn_scripted_upstream(vec![sse.clone(), sse]).await;
+
+        let raw1 = b"image-one-payload";
+        let b64_1 = base64::engine::general_purpose::STANDARD.encode(raw1);
+        let sha1 = sha256_hex(raw1);
+        let url1 = format!("data:image/png;base64,{b64_1}");
+
+        let raw2 = b"image-two-payload";
+        let b64_2 = base64::engine::general_purpose::STANDARD.encode(raw2);
+        let sha2 = sha256_hex(raw2);
+        let url2 = format!("data:image/png;base64,{b64_2}");
+
+        let raw3 = b"image-thr-payload";
+        let b64_3 = base64::engine::general_purpose::STANDARD.encode(raw3);
+        let sha3 = sha256_hex(raw3);
+        let url3 = format!("data:image/png;base64,{b64_3}");
+
+        // Cap fits 2 entries, not 3.
+        let cap = url1.len() + url2.len() + 10;
+        assert!(url1.len() + url2.len() + url3.len() > cap);
+
+        let app = make_app(upstream_url, cap);
+        let old1 = Instant::now() - Duration::from_secs(120);
+        let old2 = Instant::now() - Duration::from_secs(60);
+        {
+            let mut m = app.media.lock().await;
+            m.insert(
+                sha1.clone(),
+                MediaEntry {
+                    bytes: url1.len(),
+                    data_url: url1,
+                    last_used: old1,
+                },
+            );
+            m.insert(
+                sha2.clone(),
+                MediaEntry {
+                    bytes: url2.len(),
+                    data_url: url2,
+                    last_used: old2,
+                },
+            );
+        }
+
+        let base = spawn_proxy(app.clone()).await;
+        let client = reqwest::Client::new();
+
+        // Hit img1 -> its last_used must be refreshed to newer than img2.
+        let r1 = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-lru",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "image_ref", "sha256": sha1}]
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let _ = r1.text().await.unwrap();
+
+        {
+            let m = app.media.lock().await;
+            let t1 = m.get(&sha1).unwrap().last_used;
+            let t2 = m.get(&sha2).unwrap().last_used;
+            assert!(t1 > old1, "img1 last_used should have been refreshed on hit");
+            assert!(t1 > t2, "refreshed img1 should now be newer than img2");
+        }
+
+        // Upload img3 -> LRU must evict img2 (not the recently-hit img1).
+        let r2 = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-lru-2",
+                "media": [{
+                    "sha256": sha3,
+                    "media_type": "image/png",
+                    "data_b64": b64_3
+                }],
+                "messages": [{"role": "user", "content": "uploaded 3"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let _ = r2.text().await.unwrap();
+
+        let m = app.media.lock().await;
+        assert!(m.contains_key(&sha1), "recently-hit img1 must survive LRU eviction");
+        assert!(!m.contains_key(&sha2), "older untouched img2 must be evicted");
+        assert!(m.contains_key(&sha3), "newly uploaded img3 must be cached");
+    }
+
+    #[tokio::test]
+    async fn test_http_delta_done_separated_when_upstream_lacks_trailing_newline() {
+        // Upstream sends data: [DONE] with NO trailing newline, then a second turn with a single '\n'.
+        let sse_no_nl = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"}}]}\n\n",
+            "data: [DONE]"
+        )
+        .to_string();
+        let sse_one_nl = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"world\"}}]}\n\n",
+            "data: [DONE]\n"
+        )
+        .to_string();
+        let (upstream_url, _) = spawn_scripted_upstream(vec![sse_no_nl, sse_one_nl]).await;
+        let app = make_app(upstream_url, DEFAULT_MEDIA_CAP_BYTES);
+        let base = spawn_proxy(app).await;
+        let client = reqwest::Client::new();
+
+        // Turn 1: upstream omits trailing newline completely.
+        let r1 = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-no-nl",
+                "turn_id": "t1",
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let text1 = r1.text().await.unwrap();
+        assert!(
+            !text1.contains("[DONE]data:"),
+            "delta.done must not concatenate onto data: [DONE]: {text1:?}"
+        );
+        assert!(
+            text1.lines().any(|l| l == "data: [DONE]"),
+            "data: [DONE] must stay on its own line: {text1:?}"
+        );
+        assert!(
+            text1
+                .split("\n\n")
+                .any(|ev| ev.trim_start().starts_with(r#"data: {"type":"delta.done""#)),
+            "delta.done must be its own SSE event: {text1:?}"
+        );
+        let done1 = parse_delta_done(&text1).expect("delta.done must parse cleanly on turn 1");
+        assert_eq!(done1["turn_id"], "t1");
+        assert_eq!(done1["prefix_len"], 2);
+
+        // Turn 2: upstream ends with a single '\n' (no blank line before delta.done).
+        let r2 = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-no-nl",
+                "turn_id": "t2",
+                "model": "m",
+                "prefix_hash": done1["prefix_hash"],
+                "prefix_len": 2,
+                "messages": [{"role": "user", "content": "again"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let text2 = r2.text().await.unwrap();
+        assert!(
+            text2
+                .split("\n\n")
+                .any(|ev| ev.trim_start().starts_with(r#"data: {"type":"delta.done""#)),
+            "delta.done must be its own SSE event after single newline: {text2:?}"
+        );
+        let done2 = parse_delta_done(&text2).expect("delta.done must parse cleanly on turn 2");
+        assert_eq!(done2["turn_id"], "t2");
+        assert_eq!(done2["prefix_len"], 4);
+    }
+
+    #[tokio::test]
+    async fn test_http_client_disconnect_during_upstream_stall_clears_in_flight() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_srv = count.clone();
+
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let n = count_srv.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        // Send HTTP 200 headers immediately, then stall forever with no body chunks.
+                        let stalled =
+                            futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from_stream(stalled))
+                            .unwrap()
+                    } else {
+                        let sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"recovered\"}}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(up_listener, upstream).await.unwrap();
+        });
+
+        let app = make_app(
+            format!("http://{up_addr}/v1/chat/completions"),
+            DEFAULT_MEDIA_CAP_BYTES,
+        );
+        let base = spawn_proxy(app.clone()).await;
+        let client = reqwest::Client::new();
+
+        // Turn 1: receives 200 OK headers while upstream stalls before sending any body chunk.
+        let resp = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-stall",
+                "turn_id": "t1",
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            app.sessions.lock().await.get("sess-stall").unwrap().in_flight,
+            "in_flight should be true while upstream is stalled"
+        );
+
+        // Client drops the response stream before receiving any body bytes.
+        let stream = resp.bytes_stream();
+        let dropped_at = Instant::now();
+        drop(stream);
+
+        let mut cleared = false;
+        while dropped_at.elapsed() < Duration::from_millis(500) {
+            if let Some(sess) = app.sessions.lock().await.get("sess-stall") {
+                if !sess.in_flight {
+                    cleared = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            cleared,
+            "in_flight must clear within 500ms after client disconnect during upstream stall"
+        );
+        {
+            let sessions = app.sessions.lock().await;
+            let sess = sessions.get("sess-stall").unwrap();
+            assert!(sess.messages.is_empty(), "stalled aborted turn must not commit messages");
+            assert!(sess.prefix_hash.is_empty());
+        }
+
+        // Subsequent request must succeed without 409 turn_in_flight.
+        let r2 = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({
+                "canon": 1,
+                "session_id": "sess-stall",
+                "turn_id": "t2",
+                "model": "m",
+                "messages": [{"role": "user", "content": "retry"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let done2 = parse_delta_done(&r2.text().await.unwrap()).expect("delta.done on retry");
+        assert_eq!(done2["turn_id"], "t2");
+        assert_eq!(done2["prefix_len"], 2);
+    }
 }

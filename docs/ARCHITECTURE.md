@@ -1,0 +1,259 @@
+# Delta Proxy Architecture
+
+`minimal-agent-delta-proxy` is a stateful Rust HTTP proxy for OpenAI-compatible chat completion endpoints (`src/main.rs`). The client sends only new messages and new media blobs on each turn. The proxy stores the full conversation and decoded media in memory, rebuilds the complete OpenAI request body, and streams the upstream response back. Upstream sees a standard OpenAI request, so prompt prefix caching stays warm.
+
+## System Flow
+
+The CLI selects the `generic-endpoint` provider with the `openai-chat-delta` wire surface and sends compact delta envelopes to `delta-proxy`. The proxy expands media references, prepends the stored prefix, forwards a full OpenAI request to `UPSTREAM_URL`, and appends a `delta.done` Server-Sent Events (SSE) frame after upstream completes.
+
+```text
+┌──────────┐              ┌──────────────────┐                    ┌─────────────┐                   ┌──────────────┐
+│ CLI Host │              │ generic-endpoint │                    │ delta-proxy │                   │ Upstream API │
+└─────┬────┘              └─────────┬────────┘                    └──────┬──────┘                   └───────┬──────┘
+      │                             │                                    │                                  │
+      │  openai-chat-delta + auth   │                                    │                                  │
+      │─────────────────────────────▶                                    │                                  │
+      │                             │                                    │                                  │
+      │                             │  POST /v1/delta/chat/completions   │                                  │
+      │                             │────────────────────────────────────▶                                  │
+      │                             │                                    │                                  │
+      │                             │                                    │  POST UPSTREAM_URL (full body)   │
+      │                             │                                    │──────────────────────────────────▶
+      │                             │                                    │                                  │
+      │                             │                                    │        SSE chunks + DONE         │
+      │                             │                                    ◀╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌│
+      │                             │                                    │                                  │
+      │                             │  SSE chunks + DONE + delta.done    │                                  │
+      │                             ◀╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌│                                  │
+      │                             │                                    │                                  │
+┌─────┴────┐              ┌─────────┴────────┐                    ┌──────┴──────┐                   ┌───────┴──────┐
+│ CLI Host │              │ generic-endpoint │                    │ delta-proxy │                   │ Upstream API │
+└──────────┘              └──────────────────┘                    └─────────────┘                   └──────────────┘
+```
+
+## HTTP Routes and Middleware
+
+The server binds `127.0.0.1:<PORT>` (default `8787`) with an Axum `Router` built in `build_router`.
+
+| Method and Path | Handler | Behavior |
+| --- | --- | --- |
+| `GET /healthz` | `healthz` | Returns `200 OK` with `{"ok": true}`. |
+| `POST /v1/chat/completions` | `passthrough` | Forwards the raw body to `UPSTREAM_URL` with resolved auth headers and streams the response back with `x-delta-proxy: 1`. |
+| `POST /v1/delta/chat/completions` | `delta` | Validates the delta envelope, updates the media cache, verifies the session prefix, rebuilds the full request, streams SSE, commits state, and emits `delta.done`. |
+
+Middleware layers wrap the router in Axum outer-to-inner execution order:
+
+1. `tower_http::decompression::RequestDecompressionLayer::new()` runs first on incoming requests. `Cargo.toml` enables the `decompression-gzip` feature, so gzip-compressed request bodies decompress before body extraction.
+2. `axum::extract::DefaultBodyLimit::max(max_body)` runs inside decompression (`max_body = MAX_BODY_MB * 1024 * 1024`, default `16` MiB). Enforcing the limit after decompression caps both raw JSON bodies and decompressed gzip payloads.
+
+## Request Lifecycle in `delta`
+
+```text
+ ┌─────────────────────────────────────────────────────────────┐
+ │ 1. Middleware: RequestDecompressionLayer (gzip)             │
+ │    then DefaultBodyLimit (MAX_BODY_MB, default 16 MiB)      │
+ └─────────────────────────────────────────────────────────────┘
+                                |
+                                v
+ ┌─────────────────────────────────────────────────────────────┐
+ │ 2. Validate envelope & media (outside locks)                │  err  ┌────────────────────────────┐
+ │    canon in {0, 1}, session_id non-empty,                   │------>│ 400 bad_envelope           │
+ │    base64 decode + SHA-256 check on req.media[]             │       └────────────────────────────┘
+ └─────────────────────────────────────────────────────────────┘
+                                |
+                                v
+ ┌─────────────────────────────────────────────────────────────┐
+ │ 3. Lock App.media (released before sessions lock)           │
+ │    ingest -> TTL evict -> hit refresh -> LRU cap evict      │
+ │    -> clone only hashes referenced in req.messages          │
+ └─────────────────────────────────────────────────────────────┘
+                                |
+                                v
+ ┌─────────────────────────────────────────────────────────────┐  409  ┌────────────────────────────┐
+ │ 4. Lock App.sessions                                        │------>│ 409 delta_conflict         │
+ │    TTL evict (keep in_flight) -> check in_flight            │       │ (in_flight/prefix/unknown) │
+ │    -> verify prefix_hash -> expand_refs                     │       └────────────────────────────┘
+ │    -> set in_flight=true + create InFlightGuard             │  422  ┌────────────────────────────┐
+ │    (RAII Drop clears in_flight on cancel/panic)             │------>│ 422 media_missing          │
+ └─────────────────────────────────────────────────────────────┘       └────────────────────────────┘
+                                |
+                                v
+ ┌─────────────────────────────────────────────────────────────┐       ┌────────────────────────────┐
+ │ 5. Build full OpenAI body & POST UPSTREAM_URL               │  err  │ release + disarm           │
+ │    model, messages, stream, include_usage=true, rest        │------>│ 502 or upstream status     │
+ └─────────────────────────────────────────────────────────────┘       └────────────────────────────┘
+                                |
+                                v
+ ┌─────────────────────────────────────────────────────────────┐
+ │ 6. Spawn stream task: tokio::select! (biased)               │ abort ┌────────────────────────────┐
+ │    tx.closed() abort guard | upstream SSE chunks            │------>│ in_flight=false            │
+ │    apply_sse_line -> AssistantAccumulator + usage           │       │ skip commit, disarm        │
+ └─────────────────────────────────────────────────────────────┘       └────────────────────────────┘
+                                |
+                                v
+ ┌─────────────────────────────────────────────────────────────┐
+ │ 7. Commit & finish (EOF with stream_ok=true)                │
+ │    Lock App.sessions -> save messages + prefix_hash         │
+ │    -> in_flight=false, disarm -> emit delta.done            │
+ └─────────────────────────────────────────────────────────────┘
+```
+
+## Concurrency Model
+
+### `App` State and Lock Ordering
+
+`App` holds shared immutable configuration (`Config`), a `reqwest::Client` (with a 15-second connect timeout), and two async mutexes:
+
+1. `sessions: tokio::sync::Mutex<HashMap<String, Session>>`
+2. `media: tokio::sync::Mutex<HashMap<String, MediaEntry>>`
+
+Lock discipline in `delta` is strict and never nested:
+
+1. Base64 decoding and SHA-256 verification of `req.media` run outside both locks.
+2. `App.media` is locked, updated, evicted, and queried for only the hashes referenced by `req.messages`. The guard drops at the end of the block.
+3. `App.sessions` is locked only after `App.media` is unlocked.
+4. `App.sessions` is dropped before the upstream `reqwest` call starts, and acquired again only to release `in_flight` or commit the completed turn.
+
+Because the two mutexes are never held together, lock-order deadlocks cannot occur.
+
+### `InFlightGuard` RAII Drop Safety
+
+Each `Session` carries an `in_flight: bool` flag so concurrent requests on the same `session_id` fail fast with `409 turn_in_flight`. As soon as `delta` sets `in_flight = true`, it constructs `InFlightGuard::new(app.clone(), req.session_id.clone())`.
+
+1. On normal upstream error, non-2xx status, stream abort, or normal commit, the code sets `in_flight = false` and calls `guard.disarm()`.
+2. When streaming starts, `guard` moves into the spawned Tokio task.
+3. If a handler or spawned task is cancelled or panics while `active` is still `true`, `Drop` runs. It first tries `self.app.sessions.try_lock()` to clear `in_flight` synchronously. If the mutex is contended, it spawns a cleanup task on `tokio::runtime::Handle::try_current()` that awaits `release(&app, &sid)`.
+
+## Wire Envelope Schema
+
+### Request (`DeltaRequest`)
+
+| Field | Type | Default / Rule | Meaning |
+| --- | --- | --- | --- |
+| `canon` | `u32` | `0` (must be `0` or `1`) | Canonicalization version. Other values return `400 bad_envelope`. |
+| `session_id` | `string` | Required, non-empty | Session key in `App.sessions`. Empty returns `400 bad_envelope`. |
+| `turn_id` | `string` | `""` | Client turn identifier echoed in `delta.done`. |
+| `prefix_hash` | `string` | `""` | Bare 64-character lowercase hex SHA-256 of the expected prefix. |
+| `prefix_len` | `usize` | `0` | Number of stored messages to keep before appending `messages`. |
+| `replace_from` | `usize \| null` | `null` | Accepted on the wire for forward compatibility, currently unused. |
+| `messages` | `array<object>` | `[]` | New tail messages to append (or full conversation when `prefix_hash` is empty and `prefix_len == 0`). |
+| `media` | `array<MediaIn>` | `[]` | New media blobs to ingest: `{"sha256", "media_type", "data_b64"}`. |
+| `model` | `string \| null` | `null` (`""` upstream) | Forwarded as `model` in the upstream body. |
+| `stream` | `bool \| null` | `null` (`true` upstream) | Forwarded as `stream` in the upstream body. |
+| extra fields (`rest`) | `map<string, any>` | Flattened | Additional OpenAI fields (for example `tools`, `temperature`, `max_tokens`) copied verbatim into the upstream body. |
+
+Before copying `rest`, the proxy inserts `"stream_options": {"include_usage": true}` into the upstream request body so upstream reports token usage in the SSE stream.
+
+Inside `messages[].content[]`, clients can send compact image references:
+
+```json
+{"type": "image_ref", "sha256": "<64-char lowercase hex>", "detail": "high"}
+```
+
+`expand_refs` replaces each `image_ref` with a standard OpenAI `image_url` part (`detail` is preserved when present):
+
+```json
+{"type": "image_url", "image_url": {"url": "data:<media_type>;base64,<data_b64>", "detail": "high"}}
+```
+
+### Session Matching Rules
+
+1. Existing session with `!prefix_hash.is_empty()` or `prefix_len > 0`: verifies `!s.in_flight`, checks `prefix_len <= s.messages.len()` and `prefix_hash(&s.messages[..prefix_len]) == req.prefix_hash`, slices `s.messages[..prefix_len]`, expands `req.messages`, and appends them. This supports both append-only turns and prefix rewind.
+2. Existing session with empty `prefix_hash` and `prefix_len == 0`: verifies `!s.in_flight` and replaces the full session message list with the expanded `req.messages`.
+3. Unknown session (`None`): rejects with `409 session_unknown` if `prefix_len > 0` or `!prefix_hash.is_empty()`. Otherwise inserts a new `Session` with `in_flight: true` and uses expanded `req.messages` as the full list.
+
+### Response Trailer (`DeltaDone`)
+
+After a clean upstream stream ends, the proxy emits one trailing SSE data event:
+
+```json
+{
+  "type": "delta.done",
+  "turn_id": "turn-1",
+  "prefix_hash": "<64-char lowercase hex>",
+  "prefix_len": 4,
+  "usage": { "prompt_tokens": 120, "completion_tokens": 35, "total_tokens": 155 }
+}
+```
+
+## `prefix_hash` Canonicalization
+
+`prefix_hash(messages)` produces a bare 64-character lowercase hexadecimal SHA-256 digest (no `sha256:` prefix):
+
+1. `hashable_message` clones each message and inspects `content` when it is an array.
+2. For each part with `type == "image_url"` whose `image_url.url` contains `;base64,`, it decodes the standard base64 payload into raw bytes, hashes the raw bytes with SHA-256, and replaces the part with `{"type": "image", "sha256": "<64-char lowercase hex>"}`.
+3. Because only the raw image bytes are hashed, `prefix_hash` is invariant across MIME type labels, `detail` settings, and `image_ref` vs `image_url` wire forms.
+4. `canonical` serializes the array with no whitespace and lexicographically sorted object keys at every nesting depth (`keys.sort()`).
+5. `sha256_hex` hashes the UTF-8 bytes of the canonical JSON string.
+
+## Media Cache Eviction and Lookup
+
+Each `MediaEntry` stores `{ data_url, bytes: data_url.len(), last_used: Instant }` keyed by lowercase raw-byte SHA-256 hex.
+
+Inside the `App.media` lock on each `delta` request:
+
+1. Ingest all pre-validated items from `req.media` with `last_used = now`.
+2. Evict expired entries (`now_expired(e.last_used, media_ttl)`) first, so expired items are never resurrected by a cache hit.
+3. Refresh `entry.last_used = now` for every hash in `referenced_hashes` (`collect_image_ref_hashes(&req.messages)`) before LRU eviction, protecting active references from eviction under cap pressure.
+4. Evict the least-recently-used entry (`min_by_key(|(_, e)| e.last_used)`) repeatedly until total `bytes <= media_cap_bytes` (default `256` MiB).
+5. Clone only the entries present in `referenced_hashes` into a local `referenced_media` map (updating `last_used`), avoiding full-cache copies and avoiding holding `App.media` during session expansion.
+
+## Streaming, `AssistantAccumulator`, and `delta.done` Framing
+
+Upstream streaming runs inside a spawned Tokio task writing to a bounded `mpsc::channel(32)` wrapped in `ReceiverStream`:
+
+1. Response headers are `content-type: text/event-stream`, `cache-control: no-cache`, `x-accel-buffering: no`, and `x-delta-proxy: 1`.
+2. The receive loop uses `tokio::select! { biased; _ = tx.closed() => ..., item = s.next() => ... }`. Polling `tx.closed()` first aborts upstream consumption immediately when the client disconnects, sets `stream_ok = false`, clears `in_flight`, and skips committing the partial turn.
+3. Each chunk is forwarded downstream verbatim while complete `\n`-terminated SSE lines (plus any residual `buf` at clean EOF) pass to `apply_sse_line`.
+4. `apply_sse_line` strips `data:`, ignores `[DONE]`, records non-null top-level `usage`, and feeds `choices[0].delta` into `AssistantAccumulator`.
+
+`AssistantAccumulator` reconstructs the stored assistant message cleanly:
+
+1. Lazy initialization: `ensure_assistant()` creates `{"role": role, "content": ""}` only when non-empty `content`, non-empty `reasoning_content`, or a non-empty `tool_calls` array arrives. An empty stream yields `None` and appends no message.
+2. `role`: updates only when `delta.role` is a non-empty string.
+3. `content` and `reasoning_content`: concatenate non-empty string deltas. `reasoning_content` is added to the JSON object only when seen.
+4. `tool_calls`: grows the array by `call.index` (default `0`) with `{"id":"","type":"function","function":{"name":"","arguments":""}}`. Empty strings in `id`, `type`, `function.name`, and `function.arguments` are ignored via `.filter(|s| !s.is_empty())` so follow-up streaming chunks cannot overwrite `id` or `type` with `""`.
+
+`delta.done` newline framing protects SSE parsers when upstream omits trailing blank lines after `data: [DONE]`:
+
+1. The stream loop tracks `trailing_newlines: u8` across chunks (initialized to `2`, ignoring `\r`, clamped to `0..=2`).
+2. Before formatting `delta.done`, it picks separator `sep`: `"\n\n"` when `trailing_newlines == 0`, `"\n"` when `trailing_newlines == 1`, and `""` when `trailing_newlines >= 2`.
+3. It sends `{sep}data: <DeltaDone JSON>\n\n`, guaranteeing a full SSE event boundary after `[DONE]`.
+
+## Error Status and Code Reference
+
+| HTTP Status | Body Shape | Trigger |
+| --- | --- | --- |
+| `400 Bad Request` | `{"error": {"code": "bad_envelope", "message": "..."}}` | `canon` not in `{0, 1}`, empty `session_id`, invalid base64 in `media[].data_b64`, or `media[].sha256` mismatch against decoded bytes. |
+| `409 Conflict` | `{"error": {"code": "turn_in_flight", "type": "delta_conflict"}, "prefix_hash": "...", "prefix_len": N}` | Another turn is currently in flight for `session_id`. |
+| `409 Conflict` | `{"error": {"code": "prefix_mismatch", "type": "delta_conflict"}, "prefix_hash": "...", "prefix_len": N}` | `prefix_len` exceeds stored session length or `prefix_hash` differs from stored prefix hash. |
+| `409 Conflict` | `{"error": {"code": "session_unknown", "type": "delta_conflict"}}` | `session_id` is absent (or expired) and request supplied `prefix_len > 0` or non-empty `prefix_hash`. |
+| `422 Unprocessable Entity` | `{"error": {"code": "media_missing", "message": "..."}}` | An `image_ref` lacks a non-empty `sha256`, or the hash is absent from the media cache. |
+| `502 Bad Gateway` | `{"error": {"message": "upstream: ...", "type": "upstream_error"}}` | `reqwest` failed to reach `UPSTREAM_URL` (on `passthrough` or `delta`). `delta` releases `in_flight` and disarms `InFlightGuard`. |
+| Upstream non-2xx | Raw upstream status and body text | `UPSTREAM_URL` returned a non-2xx status. `delta` releases `in_flight`, disarms `InFlightGuard`, and forwards `(status, text)`. |
+
+Axum also rejects payloads larger than `MAX_BODY_MB` with `413 Payload Too Large` and malformed JSON envelopes before `delta` runs.
+
+## Environment Variables and Headers
+
+### Environment Variables
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `PORT` | `8787` | Listen port on `127.0.0.1`. |
+| `UPSTREAM_URL` | `https://inference.compute.cheap/v1/chat/completions` | Target OpenAI-compatible chat completions URL. |
+| `UPSTREAM_KEY` | unset | Upstream bearer token. Empty string is treated as unset. When set, sends `Authorization: Bearer <UPSTREAM_KEY>`. When unset, forwards the client `Authorization` header. |
+| `MAX_BODY_MB` | `16` | Maximum decompressed request body size in MiB (`DefaultBodyLimit`). |
+| `SESSION_TTL_SECS` | `86400` | Default idle session TTL in seconds (24 hours). In-flight sessions are never evicted. |
+| `MEDIA_TTL_SECS` | `86400` | Default media cache entry TTL in seconds (24 hours). |
+| `MEDIA_CAP_MB` | `256` | Maximum total cached media size in MiB before LRU eviction. |
+
+### Request and Response Headers
+
+| Header | Direction | Default / Rule | Meaning |
+| --- | --- | --- | --- |
+| `Authorization` | Request | Optional | Forwarded to upstream only when `UPSTREAM_KEY` is unset or empty. |
+| `Content-Encoding` | Request | Optional (`gzip`) | Gzip bodies are decompressed by `RequestDecompressionLayer` before `DefaultBodyLimit`. |
+| `x-delta-session-ttl` | Request | `SESSION_TTL_SECS` | Per-request idle session TTL override in seconds, clamped to `1..=2592000` (1 s to 30 days). |
+| `x-delta-media-ttl` | Request | `MEDIA_TTL_SECS` | Per-request media TTL override in seconds, clamped to `1..=2592000` (1 s to 30 days). |
+| `x-delta-proxy` | Response | `1` | Set on streaming responses from both `/v1/chat/completions` and `/v1/delta/chat/completions`. |

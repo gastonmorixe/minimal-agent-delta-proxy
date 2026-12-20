@@ -1,36 +1,40 @@
 # minimal-agent-delta-proxy
 
-A small Rust proxy for OpenAI-compatible chat endpoints. The client sends
-only new messages and new media. The proxy keeps the conversation and the
-media bytes, rebuilds the full upstream body, and forwards it.
+A small Rust proxy for OpenAI-compatible chat endpoints. The client sends only new messages and new media. The proxy keeps the conversation and the media bytes in memory, rebuilds the full upstream body, and forwards it.
 
-- `GET /healthz`: health check.
-- `POST /v1/chat/completions`: plain passthrough.
-- `POST /v1/delta/chat/completions`: delta envelope. See
-  `research/2026-12-20-delta-proxy/RESEARCH.md`.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, wire envelope schema, lock ordering, eviction rules, and error codes.
 
-## Env
+## Endpoints
+
+| Method and Path | Behavior |
+| --- | --- |
+| `GET /healthz` | Health check returning `{"ok": true}`. |
+| `POST /v1/chat/completions` | Plain passthrough to `UPSTREAM_URL`. |
+| `POST /v1/delta/chat/completions` | Stateful delta envelope endpoint with SSE streaming and `delta.done` trailer. |
+
+## Environment Variables
 
 | Name | Default | Meaning |
 | --- | --- | --- |
-| `PORT` | `8787` | listen port on 127.0.0.1 |
-| `UPSTREAM_URL` | `https://inference.compute.cheap/v1/chat/completions` | upstream chat endpoint |
-| `UPSTREAM_KEY` | none | upstream bearer key. Else the client `Authorization` header is passed through |
-| `MAX_BODY_MB` | `16` | request body cap |
-| `SESSION_TTL_SECS` | `86400` | idle session lifetime |
-| `MEDIA_TTL_SECS` | `86400` | media cache lifetime |
-| `MEDIA_CAP_MB` | `256` | media cache byte cap |
+| `PORT` | `8787` | Listen port on `127.0.0.1`. |
+| `UPSTREAM_URL` | `https://inference.compute.cheap/v1/chat/completions` | Upstream OpenAI-compatible chat endpoint. |
+| `UPSTREAM_KEY` | none | Upstream bearer token (empty is treated as unset). When unset, the client `Authorization` header passes through. |
+| `MAX_BODY_MB` | `16` | Decompressed request body cap in MiB (after gzip decompression). |
+| `SESSION_TTL_SECS` | `86400` | Default idle session lifetime in seconds. Active in-flight sessions are not evicted. |
+| `MEDIA_TTL_SECS` | `86400` | Default media cache entry lifetime in seconds. |
+| `MEDIA_CAP_MB` | `256` | Media cache LRU byte cap in MiB. |
 
-## Per-request headers
+## Headers
 
-| Header | Default | Meaning |
-| --- | --- | --- |
-| `x-delta-session-ttl` | `SESSION_TTL_SECS` | idle session lifetime in seconds (1 s to 30 days) |
-| `x-delta-media-ttl` | `MEDIA_TTL_SECS` | media cache lifetime in seconds (1 s to 30 days) |
+| Header | Direction | Default / Rule | Meaning |
+| --- | --- | --- | --- |
+| `Authorization` | Request | Optional | Forwarded to upstream when `UPSTREAM_KEY` is unset or empty. |
+| `Content-Encoding` | Request | Optional (`gzip`) | Gzip-encoded bodies decompress automatically before body limit checks. |
+| `x-delta-session-ttl` | Request | `SESSION_TTL_SECS` | Per-request idle session lifetime in seconds (clamped to 1 s to 30 days). |
+| `x-delta-media-ttl` | Request | `MEDIA_TTL_SECS` | Per-request media cache lifetime in seconds (clamped to 1 s to 30 days). |
+| `x-delta-proxy` | Response | `1` | Added to streaming responses from passthrough and delta routes. |
 
-The client `Authorization` header is forwarded when `UPSTREAM_KEY` is unset.
-
-## Build
+## Build and Run
 
 ```bash
 cargo build --release
