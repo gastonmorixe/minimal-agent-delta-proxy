@@ -27,8 +27,8 @@
 	<key>ProcessType</key>
 	<string>Interactive</string>
 	<key>StandardOutPath</key>
-	<string>DELTA_PROXY_DIR/proxy.log</string>
+	<string>__HOME__/.minimal-agent/delta-proxy/logs/delta-proxy.log</string>
 	<key>StandardErrorPath</key>
-	<string>DELTA_PROXY_DIR/proxy.log</string>
+	<string>__HOME__/.minimal-agent/delta-proxy/logs/delta-proxy.log</string>
 </dict>
 </plist>

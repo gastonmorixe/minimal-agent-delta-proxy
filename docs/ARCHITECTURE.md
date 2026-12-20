@@ -1,10 +1,10 @@
 # Delta Proxy Architecture
 
-`minimal-agent-delta-proxy` is a stateful Rust HTTP proxy for OpenAI-compatible chat completion endpoints (`src/main.rs`). The client sends only new messages and new media blobs on each turn. The proxy stores the full conversation and decoded media in memory, rebuilds the complete OpenAI request body, and streams the upstream response back. Upstream sees a standard OpenAI request, so prompt prefix caching stays warm.
+`minimal-agent-delta-proxy` is a speed-up and cache layer between LLM clients and LLM providers (see the README for the positioning). Today it supports one pair: minimal-agent delta envelope in, OpenAI chat completions out (`src/main.rs`, with `auth.rs`, `config.rs`, `home.rs`, `jsonc.rs`, `upstream.rs`). The client sends only new messages and new media blobs on each turn. The proxy stores the full conversation and decoded media in memory, rebuilds the complete OpenAI request body, and streams the upstream response back. Upstream sees a standard OpenAI request, so prompt prefix caching stays warm.
 
 ## System Flow
 
-The CLI selects the `generic-endpoint` provider with the `openai-chat-delta` wire surface and sends compact delta envelopes to `delta-proxy`. The proxy expands media references, prepends the stored prefix, forwards a full OpenAI request to `UPSTREAM_URL`, and appends a `delta.done` Server-Sent Events (SSE) frame after upstream completes.
+The CLI selects the `generic-endpoint` provider with the `openai-chat-delta` wire surface and sends compact delta envelopes to `delta-proxy`. The proxy expands media references, prepends the stored prefix, forwards a full OpenAI request to the resolved upstream (`X-Delta-Upstream`, else `UPSTREAM_URL`), and appends a `delta.done` Server-Sent Events (SSE) frame after upstream completes. The diagrams below write `UPSTREAM_URL` for the resolved upstream.
 
 ```text
 ┌──────────┐              ┌──────────────────┐                    ┌─────────────┐                   ┌──────────────┐
@@ -38,7 +38,7 @@ The server binds `127.0.0.1:<PORT>` (default `8787`) with an Axum `Router` built
 | Method and Path | Handler | Behavior |
 | --- | --- | --- |
 | `GET /healthz` | `healthz` | Returns `200 OK` with `{"ok": true}`. |
-| `POST /v1/chat/completions` | `passthrough` | Forwards the raw body to `UPSTREAM_URL` with resolved auth headers and streams the response back with `x-delta-proxy: 1`. |
+| `POST /v1/chat/completions` | `passthrough` | Forwards the raw body to the resolved upstream with resolved auth headers and streams the response back with `x-delta-proxy: 1`. |
 | `POST /v1/delta/chat/completions` | `delta` | Validates the delta envelope, updates the media cache, verifies the session prefix, rebuilds the full request, streams SSE, commits state, and emits `delta.done`. |
 
 Middleware layers wrap the router in Axum outer-to-inner execution order:
@@ -224,13 +224,15 @@ Upstream streaming runs inside a spawned Tokio task writing to a bounded `mpsc::
 
 | HTTP Status | Body Shape | Trigger |
 | --- | --- | --- |
+| `401 Unauthorized` | `{"error": {"code": "unauthorized", "message": "..."}}` | `X-Delta-Proxy-Key` is missing, empty or wrong, on any route except `GET /healthz`. Keys are compared by sha256, in constant time. |
+| `400 Bad Request` | `{"error": {"code": "bad_upstream", "message": "..."}}` | `X-Delta-Upstream` is not a valid `http` or `https` URL, or it is absent and no default upstream (`UPSTREAM_URL` or `default_upstream_url`) is set. |
 | `400 Bad Request` | `{"error": {"code": "bad_envelope", "message": "..."}}` | `canon` not in `{0, 1}`, empty `session_id`, invalid base64 in `media[].data_b64`, or `media[].sha256` mismatch against decoded bytes. |
 | `409 Conflict` | `{"error": {"code": "turn_in_flight", "type": "delta_conflict"}, "prefix_hash": "...", "prefix_len": N}` | Another turn is currently in flight for `session_id`. |
 | `409 Conflict` | `{"error": {"code": "prefix_mismatch", "type": "delta_conflict"}, "prefix_hash": "...", "prefix_len": N}` | `prefix_len` exceeds stored session length or `prefix_hash` differs from stored prefix hash. |
 | `409 Conflict` | `{"error": {"code": "session_unknown", "type": "delta_conflict"}}` | `session_id` is absent (or expired) and request supplied `prefix_len > 0` or non-empty `prefix_hash`. |
 | `422 Unprocessable Entity` | `{"error": {"code": "media_missing", "message": "..."}}` | An `image_ref` lacks a non-empty `sha256`, or the hash is absent from the media cache. |
-| `502 Bad Gateway` | `{"error": {"message": "upstream: ...", "type": "upstream_error"}}` | `reqwest` failed to reach `UPSTREAM_URL` (on `passthrough` or `delta`). `delta` releases `in_flight` and disarms `InFlightGuard`. |
-| Upstream non-2xx | Raw upstream status and body text | `UPSTREAM_URL` returned a non-2xx status. `delta` releases `in_flight`, disarms `InFlightGuard`, and forwards `(status, text)`. |
+| `502 Bad Gateway` | `{"error": {"message": "upstream: ...", "type": "upstream_error"}}` | `reqwest` failed to reach the resolved upstream (on `passthrough` or `delta`). `delta` releases `in_flight` and disarms `InFlightGuard`. |
+| Upstream non-2xx | Raw upstream status and body text | The resolved upstream returned a non-2xx status. `delta` releases `in_flight`, disarms `InFlightGuard`, and forwards `(status, text)`. |
 
 Axum also rejects payloads larger than `MAX_BODY_MB` with `413 Payload Too Large` and malformed JSON envelopes before `delta` runs.
 
@@ -241,8 +243,10 @@ Axum also rejects payloads larger than `MAX_BODY_MB` with `413 Payload Too Large
 | Variable | Default | Behavior |
 | --- | --- | --- |
 | `PORT` | `8787` | Listen port on `127.0.0.1`. |
-| `UPSTREAM_URL` | `https://inference.compute.cheap/v1/chat/completions` | Target OpenAI-compatible chat completions URL. |
-| `UPSTREAM_KEY` | unset | Upstream bearer token. Empty string is treated as unset. When set, sends `Authorization: Bearer <UPSTREAM_KEY>`. When unset, forwards the client `Authorization` header. |
+| `DELTA_PROXY_HOME` | `$HOME/.minimal-agent/delta-proxy` | Home dir: `config.jsonc`, `keys/proxy-keys.jsonc`, `logs/`. Files are JSONC. Env vars win over `config.jsonc`. |
+| `DELTA_PROXY_KEY` | unset | Comma-separated proxy keys, added to `keys/proxy-keys.jsonc`. With no enabled key, every route except `GET /healthz` returns 401. |
+| `UPSTREAM_URL` | unset (no built-in default) | Default upstream when `X-Delta-Upstream` is absent. A base URL gets `/chat/completions` appended. |
+| `UPSTREAM_KEY` | unset | Upstream bearer token. Empty string is treated as unset. Sent as `Authorization: Bearer <UPSTREAM_KEY>` only when the client sends no `Authorization` and no `X-Delta-Upstream`. |
 | `MAX_BODY_MB` | `16` | Maximum decompressed request body size in MiB (`DefaultBodyLimit`). |
 | `SESSION_TTL_SECS` | `86400` | Default idle session TTL in seconds (24 hours). In-flight sessions are never evicted. |
 | `MEDIA_TTL_SECS` | `86400` | Default media cache entry TTL in seconds (24 hours). |
@@ -252,7 +256,9 @@ Axum also rejects payloads larger than `MAX_BODY_MB` with `413 Payload Too Large
 
 | Header | Direction | Default / Rule | Meaning |
 | --- | --- | --- | --- |
-| `Authorization` | Request | Optional | Forwarded to upstream only when `UPSTREAM_KEY` is unset or empty. |
+| `X-Delta-Proxy-Key` | Request | Required, except `GET /healthz` | Proxy key. Missing or wrong: 401 `unauthorized`. Never forwarded. |
+| `X-Delta-Upstream` | Request | `UPSTREAM_URL` | Upstream for this request (`http` or `https`). Invalid, or absent with no default: 400 `bad_upstream`. Never forwarded. |
+| `Authorization` | Request | Optional | Forwarded to upstream unchanged. Sessions and media are scoped by a tenant id: sha256 of the resolved upstream URL and this value. |
 | `Content-Encoding` | Request | Optional (`gzip`) | Gzip bodies are decompressed by `RequestDecompressionLayer` before `DefaultBodyLimit`. |
 | `x-delta-session-ttl` | Request | `SESSION_TTL_SECS` | Per-request idle session TTL override in seconds, clamped to `1..=2592000` (1 s to 30 days). |
 | `x-delta-media-ttl` | Request | `MEDIA_TTL_SECS` | Per-request media TTL override in seconds, clamped to `1..=2592000` (1 s to 30 days). |

@@ -1,6 +1,8 @@
 # minimal-agent-delta-proxy
 
-A small Rust proxy for OpenAI-compatible chat endpoints. The client sends only new messages and new media. The proxy keeps the conversation and the media bytes in memory, rebuilds the full upstream body, and forwards it.
+`minimal-agent-delta-proxy` is a speed-up and cache layer between LLM clients and LLM providers. A client sends only what is new in a turn: new messages, and each image or file one time. The proxy keeps the conversation and the media in a tenant-scoped, two-tier cache (RAM, then disk). It rebuilds the full request in the wire format of the selected provider and streams the answer back in the wire format of the client. Input protocols and output protocols are separate adapters around one protocol-neutral conversation model. So a new client protocol (OpenAI Responses, Anthropic Messages, Gemini, plain OpenAI chat with server-side diffing) or a new provider is one adapter, not a new proxy.
+
+Today it supports one pair: minimal-agent delta envelope in, OpenAI chat completions out. The cache is in RAM only for now (the disk tier and the adapter split are planned).
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, wire envelope schema, lock ordering, eviction rules, and error codes.
 
@@ -9,16 +11,30 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, wi
 | Method and Path | Behavior |
 | --- | --- |
 | `GET /healthz` | Health check returning `{"ok": true}`. |
-| `POST /v1/chat/completions` | Plain passthrough to `UPSTREAM_URL`. |
-| `POST /v1/delta/chat/completions` | Stateful delta envelope endpoint with SSE streaming and `delta.done` trailer. |
+| `POST /v1/chat/completions` | Plain passthrough to the resolved upstream. Needs `X-Delta-Proxy-Key`. |
+| `POST /v1/delta/chat/completions` | Stateful delta envelope endpoint with SSE streaming and `delta.done` trailer. Needs `X-Delta-Proxy-Key`. |
+
+## Home Directory
+
+`DELTA_PROXY_HOME` (default `$HOME/.minimal-agent/delta-proxy`, a leading `~/` expands to `$HOME`) holds:
+
+| Path | Mode | Content |
+| --- | --- | --- |
+| `config.jsonc` | `0600` | Optional settings: `port`, `default_upstream_url`, `upstream_key`, `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `media_cap_mb`. |
+| `keys/proxy-keys.jsonc` | `0600` | Proxy keys: `{"keys": [{"name": "laptop", "key": "<hex>", "enabled": true}]}`. Make a key with `openssl rand -hex 32`. |
+| `logs/` | `0700` | The LaunchAgent writes stdout and stderr here. |
+
+Files are JSONC (comments and trailing commas are allowed). At startup the proxy makes the missing dirs (`0700`), writes a commented template for each missing file (`0600`), and sets a group or world readable `config.jsonc` or key file to `0600` with a warning. Invalid JSONC stops the startup. Precedence: env var, then `config.jsonc`, then the built-in default.
 
 ## Environment Variables
 
 | Name | Default | Meaning |
 | --- | --- | --- |
+| `DELTA_PROXY_HOME` | `$HOME/.minimal-agent/delta-proxy` | The home directory above. |
+| `DELTA_PROXY_KEY` | none | Comma-separated proxy keys, added to the keys of `keys/proxy-keys.jsonc`. With no enabled key, every request except `GET /healthz` gets 401. |
 | `PORT` | `8787` | Listen port on `127.0.0.1`. |
-| `UPSTREAM_URL` | `https://inference.compute.cheap/v1/chat/completions` | Upstream OpenAI-compatible chat endpoint. |
-| `UPSTREAM_KEY` | none | Upstream bearer token (empty is treated as unset). When unset, the client `Authorization` header passes through. |
+| `UPSTREAM_URL` | none (no built-in default) | Default upstream when a request has no `X-Delta-Upstream`. A base URL gets `/chat/completions` appended. With no default, a request without `X-Delta-Upstream` gets 400 `bad_upstream`. |
+| `UPSTREAM_KEY` | none | Upstream bearer token (empty is treated as unset). Used only when the client sends no `Authorization` and no `X-Delta-Upstream`. |
 | `MAX_BODY_MB` | `16` | Decompressed request body cap in MiB (after gzip decompression). |
 | `SESSION_TTL_SECS` | `86400` | Default idle session lifetime in seconds. Active in-flight sessions are not evicted. |
 | `MEDIA_TTL_SECS` | `86400` | Default media cache entry lifetime in seconds. |
@@ -28,7 +44,9 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, wi
 
 | Header | Direction | Default / Rule | Meaning |
 | --- | --- | --- | --- |
-| `Authorization` | Request | Optional | Forwarded to upstream when `UPSTREAM_KEY` is unset or empty. |
+| `X-Delta-Proxy-Key` | Request | Required, except `GET /healthz` | A proxy key. A missing or wrong key gets 401 `unauthorized`. |
+| `X-Delta-Upstream` | Request | `UPSTREAM_URL` | Upstream for this request, `http` or `https` only. A base URL (`https://api.openai.com/v1`) gets `/chat/completions` appended. Invalid, or absent with no default: 400 `bad_upstream`. |
+| `Authorization` | Request | Optional | Forwarded to upstream unchanged. With no client `Authorization` and no `X-Delta-Upstream`, the proxy sends `UPSTREAM_KEY`. |
 | `Content-Encoding` | Request | Optional (`gzip`) | Gzip-encoded bodies decompress automatically before body limit checks. |
 | `x-delta-session-ttl` | Request | `SESSION_TTL_SECS` | Per-request idle session lifetime in seconds (clamped to 1 s to 30 days). |
 | `x-delta-media-ttl` | Request | `MEDIA_TTL_SECS` | Per-request media cache lifetime in seconds (clamped to 1 s to 30 days). |
@@ -40,17 +58,19 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, wi
 bun run check   # cargo fmt --check, cargo clippy -D warnings, cargo test (CI runs the same steps)
 bun run fmt     # cargo fmt
 cargo build --release
-PORT=8787 UPSTREAM_URL=https://inference.compute.cheap/v1/chat/completions ./target/release/delta-proxy
+DELTA_PROXY_KEY="$(openssl rand -hex 32)" UPSTREAM_URL=https://api.openai.com/v1 ./target/release/delta-proxy
 ```
 
 ## Run as a macOS LaunchAgent
 
 Use launchd to run the proxy, not `nohup`. Then launchd starts it again when it exits or crashes. The template is [`deploy/com.gaston.delta-proxy.plist`](deploy/com.gaston.delta-proxy.plist).
 
+The template has two placeholders: `DELTA_PROXY_DIR` (the checkout with the built binary) and `__HOME__` (the home dir of the user, for the log path under `logs/`). Render both with `sed`. The log path assumes the default `DELTA_PROXY_HOME`. Start the proxy one time by hand first, so that it makes the `logs/` dir.
+
 ```bash
 dir="$PWD"   # the delta-proxy checkout, with target/release/delta-proxy built
-plist=~/Library/LaunchAgents/com.gaston.delta-proxy.plist
-sed "s|DELTA_PROXY_DIR|$dir|g" deploy/com.gaston.delta-proxy.plist > "$plist"
+plist="$HOME/Library/LaunchAgents/com.gaston.delta-proxy.plist"
+sed -e "s|DELTA_PROXY_DIR|$dir|g" -e "s|__HOME__|$HOME|g" deploy/com.gaston.delta-proxy.plist > "$plist"
 plutil -lint "$plist"
 launchctl bootstrap user/$(id -u) "$plist"
 launchctl print user/$(id -u)/com.gaston.delta-proxy | grep -E 'state|pid|runs'
