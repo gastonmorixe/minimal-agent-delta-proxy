@@ -22,7 +22,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, wi
 | --- | --- | --- |
 | `config.jsonc` | `0600` | Optional settings: `port`, `default_upstream_url`, `upstream_key`, `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `media_cap_mb`. |
 | `keys/proxy-keys.jsonc` | `0600` | Proxy keys: `{"keys": [{"name": "laptop", "key": "<hex>", "enabled": true}]}`. Make a key with `openssl rand -hex 32`. |
-| `logs/` | `0700` | The LaunchAgent writes stdout and stderr here. |
+| `logs/` | `0700` | The service (launchd or systemd) writes stdout and stderr here. |
 
 Files are JSONC (comments and trailing commas are allowed). At startup the proxy makes the missing dirs (`0700`), writes a commented template for each missing file (`0600`), and sets a group or world readable `config.jsonc` or key file to `0600` with a warning. Invalid JSONC stops the startup. Precedence: env var, then `config.jsonc`, then the built-in default.
 
@@ -130,6 +130,59 @@ curl -s http://127.0.0.1:8787/healthz
 4. Stop a manual `nohup` copy before the bootstrap. Two copies cannot both listen on the port.
 
 A LaunchAgent runs only while the `user/<uid>` launchd domain is up. A GUI login or an SSH session starts it. For a start at boot with no login, use a LaunchDaemon in `/Library/LaunchDaemons` with a `UserName` key.
+
+## Run as a Linux systemd service
+
+Use systemd to run the proxy on Linux. The template is [`deploy/delta-proxy.service`](deploy/delta-proxy.service). It has the same env as the plist, `Restart=always` with `RestartSec=2`, `UMask=0077` (so the log is `0600`) and `NoNewPrivileges=yes`.
+
+The template has four placeholders:
+
+1. `DELTA_PROXY_DIR`: the checkout with `target/release/delta-proxy` built.
+2. `__HOME__`: the home dir of the user that runs the proxy. The unit sets `HOME` to it, and the log path uses it.
+3. `__USER_LINE__`: `User=<name>` in system scope, an empty line in user scope.
+4. `__WANTED_BY__`: `default.target` in user scope, `multi-user.target` in system scope.
+
+There are two scopes:
+
+1. User scope (the default): the unit is in `~/.config/systemd/user/` and runs in the user manager of your account. It needs no root.
+2. System scope: the unit is in `/etc/systemd/system/` with `User=<name>`. It needs root to install.
+
+A user manager runs only while the user has a session, unless linger is on. With linger off, the service stops at logout and does not start at boot. Turn linger on one time, as root:
+
+```bash
+sudo loginctl enable-linger "$USER"
+loginctl show-user "$USER" -p Linger --value   # expect yes
+```
+
+Install the user unit by hand. Comment lines in the template keep the placeholder names, so the `sed` expressions skip lines that start with `#`. Start the proxy one time by hand first, so that it makes the `logs/` dir.
+
+```bash
+dir="$PWD"   # the delta-proxy checkout, with target/release/delta-proxy built
+unit="$HOME/.config/systemd/user/delta-proxy.service"
+mkdir -p "$(dirname "$unit")"
+sed -e "/^#/!s|DELTA_PROXY_DIR|$dir|g" -e "/^#/!s|__HOME__|$HOME|g" \
+  -e "/^#/!s|__USER_LINE__||g" -e "/^#/!s|__WANTED_BY__|default.target|g" \
+  deploy/delta-proxy.service > "$unit"
+systemd-analyze --user verify "$unit"
+systemctl --user daemon-reload
+systemctl --user enable --now delta-proxy.service
+systemctl --user status delta-proxy.service
+curl -s http://127.0.0.1:8787/healthz
+```
+
+1. To restart after a new build: `systemctl --user restart delta-proxy`.
+2. To change the unit: edit the file, then `systemctl --user daemon-reload` and restart.
+3. The log is `~/.minimal-agent/delta-proxy/logs/delta-proxy.log`, the same path as on macOS. `journalctl --user -u delta-proxy` shows only the start and stop lines of systemd.
+4. Over SSH, `systemctl --user` can fail with no user bus. Then set `XDG_RUNTIME_DIR=/run/user/$(id -u)` first.
+
+[`deploy/deploy.sh`](deploy/deploy.sh) also deploys to a Linux host. It detects the OS with `uname -s`. On Linux it builds, renders the unit, runs `systemd-analyze verify` (a failure is only a warning), reloads, enables and restarts the service, waits for `/healthz`, and prints the sha, version, scope, pid and priority. In user scope it prints a warning when linger is off. It never runs `sudo` in user scope. On both OSes it sets the proxy home, `keys/` and `logs/` to `0700` and each file under `keys/` to `0600` when a mode is wider, and prints each fix.
+
+```bash
+deploy/deploy.sh <ssh-host> main                          # user scope
+DELTA_PROXY_SCOPE=system deploy/deploy.sh <ssh-host> main # system scope
+```
+
+System scope needs passwordless `sudo` on the host (`sudo -n true` must pass). The script installs the unit with `sudo install -m 0644` and sets `User=` to the SSH user. System scope is Linux only for now.
 
 ## Use with the CLI
 

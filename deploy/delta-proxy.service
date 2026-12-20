@@ -1,0 +1,35 @@
+# systemd unit template for delta-proxy (Linux).
+#
+# deploy/deploy.sh renders this file. It replaces these placeholders on each
+# line that does not start with "#":
+#   DELTA_PROXY_DIR  the checkout with target/release/delta-proxy built
+#   __HOME__         the home dir of the user that runs the proxy
+#   __USER_LINE__    "User=<name>" in system scope, an empty line in user scope
+#   __WANTED_BY__    default.target in user scope, multi-user.target in system scope
+#
+# User scope:   ~/.config/systemd/user/delta-proxy.service
+# System scope: /etc/systemd/system/delta-proxy.service
+#
+# The log path assumes the default DELTA_PROXY_HOME. UMask 0077 makes the
+# log file 0600, the same as the Umask of the macOS plist.
+
+[Unit]
+Description=delta-proxy
+After=network.target
+
+[Service]
+Type=simple
+__USER_LINE__
+ExecStart=DELTA_PROXY_DIR/target/release/delta-proxy
+Environment=HOME=__HOME__
+Environment=PORT=8787
+Environment=UPSTREAM_URL=https://inference.compute.cheap/v1/chat/completions
+Restart=always
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+StandardOutput=append:__HOME__/.minimal-agent/delta-proxy/logs/delta-proxy.log
+StandardError=append:__HOME__/.minimal-agent/delta-proxy/logs/delta-proxy.log
+
+[Install]
+WantedBy=__WANTED_BY__
