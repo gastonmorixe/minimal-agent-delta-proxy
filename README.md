@@ -20,7 +20,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, wi
 
 | Path | Mode | Content |
 | --- | --- | --- |
-| `config.jsonc` | `0600` | Optional settings: `port`, `default_upstream_url`, `upstream_key`, `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `media_cap_mb`, `upstream_idle_timeout_secs`, `upstream_total_timeout_secs`, `max_response_mb`, `upstream_allow_private`. |
+| `config.jsonc` | `0600` | Optional settings: `port`, `default_upstream_url`, `upstream_key`, `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `media_cap_mb`, `upstream_idle_timeout_secs`, `upstream_total_timeout_secs`, `max_response_mb`, `upstream_allow_private_hosts`. |
 | `keys/proxy-keys.jsonc` | `0600` | Proxy keys: `{"keys": [{"name": "laptop", "key": "<hex>", "enabled": true}]}`. Make a key with `openssl rand -hex 32`. |
 | `logs/` | `0700` | The service (launchd or systemd) writes stdout and stderr here. |
 
@@ -39,10 +39,10 @@ Files are JSONC (comments and trailing commas are allowed). At startup the proxy
 | `SESSION_TTL_SECS` | `86400` | Idle session lifetime in seconds, and the maximum for `x-delta-session-ttl`. Active in-flight sessions are not evicted. |
 | `MEDIA_TTL_SECS` | `86400` | Media cache entry lifetime in seconds, and the maximum for `x-delta-media-ttl`. |
 | `MEDIA_CAP_MB` | `256` | Media cache LRU byte cap in MiB. |
-| `UPSTREAM_IDLE_TIMEOUT_SECS` | `120` | Longest wait for the next upstream bytes (headers or a body chunk). A stall ends the delta stream with an SSE error event `upstream_timeout`, and nothing is committed. |
-| `UPSTREAM_TOTAL_TIMEOUT_SECS` | `900` | Longest time for one upstream request, from connect to the last byte. Same failure as the idle timeout. |
+| `UPSTREAM_IDLE_TIMEOUT_SECS` | `300` | Longest wait for the next upstream bytes (headers or a body chunk). 300 s leaves room for a reasoning model that sends nothing before its first token. A stall ends the delta stream with an SSE error event `upstream_timeout`, and nothing is committed. |
+| `UPSTREAM_TOTAL_TIMEOUT_SECS` | `900` | Longest time for one upstream request, from connect to the last byte, on the delta and the passthrough route. Same failure as the idle timeout. |
 | `MAX_RESPONSE_MB` | `64` | Cap on the bytes of one upstream reply on the delta route. Over the cap: SSE error event `upstream_too_large`, no commit. |
-| `UPSTREAM_ALLOW_PRIVATE` | `false` | `true` allows an upstream on a loopback, private, link-local or other blocked address (self-host). See "Upstream address guard". |
+| `UPSTREAM_ALLOW_PRIVATE_HOSTS` | empty | Comma list of exact hosts (`host` matches every port, `host:port` one port) that may be on a loopback, private, link-local or other blocked address (self-host). Every other host keeps the guard. See "Upstream address guard". The old `UPSTREAM_ALLOW_PRIVATE` refuses to start. |
 
 ## Headers
 
@@ -58,7 +58,7 @@ Files are JSONC (comments and trailing commas are allowed). At startup the proxy
 
 ## Upstream address guard
 
-The proxy works with any provider endpoint and credential, so it has no host allowlist. It blocks by address class instead. A DNS resolver inside the HTTP client refuses a host name when any of its addresses is loopback, private (RFC 1918), link-local (with `169.254.169.254`), CGNAT `100.64.0.0/10`, unspecified, multicast, broadcast or reserved, unique-local `fc00::/7`, IPv6 link-local or site-local, or an IPv4 form of one of these inside IPv6. The HTTP client connects only to the checked addresses. An IP literal host (`http://10.0.0.1/v1`) is checked before the request. Both cases get 400 `bad_upstream` with a generic message. The proxy does not follow redirects and ignores `HTTP_PROXY`. Set `upstream_allow_private` (or `UPSTREAM_ALLOW_PRIVATE=true`) to allow these addresses, for example for a model server on the LAN.
+The proxy works with any provider endpoint and credential, so it has no host allowlist. It blocks by address class instead. A DNS resolver inside the HTTP client refuses a host name when any of its addresses is loopback, private (RFC 1918), link-local (with `169.254.169.254`), CGNAT `100.64.0.0/10`, unspecified, multicast, broadcast or reserved, unique-local `fc00::/7`, IPv6 link-local or site-local, or an IPv4 form of one of these inside IPv6. The HTTP client connects only to the checked addresses. An IP literal host (`http://10.0.0.1/v1`) is checked before the request. Both cases get 400 `bad_upstream` with a generic message. The proxy does not follow redirects and ignores `HTTP_PROXY`. The guard also blocks benchmarking `198.18.0.0/15`, `192.0.0.0/24`, the TEST-NETs, Teredo `2001::/32`, NAT64 local use `64:ff9b:1::/48`, SIIT `::ffff:0:0/96`, `2001:db8::/32`, `100::/64`, and a 6to4 `2002::/16` address with a blocked IPv4 inside. To allow a model server on the LAN, list its exact host (or host:port) in `upstream_allow_private_hosts` (or `UPSTREAM_ALLOW_PRIVATE_HOSTS=llm.lan,192.168.1.20:8000`). Only a listed host may resolve to a blocked address. Every other host keeps the guard. The old `upstream_allow_private` key and `UPSTREAM_ALLOW_PRIVATE` env var were removed: the proxy refuses to start with either set. Accepted risk: a key holder can tell a name that resolves to a blocked address (400 `bad_upstream`) from a dead public name (502 `upstream_unreachable`).
 
 ## Upstream limits
 
@@ -67,8 +67,9 @@ The proxy works with any provider endpoint and credential, so it has no host all
 | Tool calls in one assistant message (`tool_calls[].index`) | 128 | SSE error event `upstream_error`, no commit |
 | One upstream SSE line | 1 MiB | SSE error event `upstream_too_large`, no commit |
 | One upstream reply (delta route) | `MAX_RESPONSE_MB` | SSE error event `upstream_too_large`, no commit |
-| Idle time between upstream bytes | `UPSTREAM_IDLE_TIMEOUT_SECS` | SSE error event `upstream_timeout`, no commit |
-| One upstream request | `UPSTREAM_TOTAL_TIMEOUT_SECS` | SSE error event `upstream_timeout`, no commit |
+| Idle time between upstream bytes | `UPSTREAM_IDLE_TIMEOUT_SECS` (300 s) | SSE error event `upstream_timeout`, no commit |
+| One upstream request (delta and passthrough) | `UPSTREAM_TOTAL_TIMEOUT_SECS` (900 s) | SSE error event `upstream_timeout`, no commit |
+| Non-2xx upstream body read | 64 KiB, 5 s | the rest is dropped, fixed `upstream_error` JSON |
 
 A delta stream that fails sends one `data: {"error": {"code": "...", "message": "upstream stream failed"}}` event, then ends with a transport error and no `delta.done`. The session keeps its last committed turn and is not in flight.
 

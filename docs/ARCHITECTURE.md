@@ -225,7 +225,7 @@ Upstream streaming runs inside a spawned Tokio task writing to a bounded `mpsc::
 | HTTP Status | Body Shape | Trigger |
 | --- | --- | --- |
 | `401 Unauthorized` | `{"error": {"code": "unauthorized", "message": "..."}}` | `X-Delta-Proxy-Key` is missing, empty or wrong, on any route except `GET /healthz`. Keys are compared by sha256, in constant time. |
-| `400 Bad Request` | `{"error": {"code": "bad_upstream", "message": "..."}}` | `X-Delta-Upstream` is not a valid `http` or `https` URL, it is absent and no default upstream (`UPSTREAM_URL` or `default_upstream_url`) is set, or the upstream host is on a blocked address (IP literal, or a name that resolves to one) and `upstream_allow_private` is off. The message names no address. |
+| `400 Bad Request` | `{"error": {"code": "bad_upstream", "message": "..."}}` | `X-Delta-Upstream` is not a valid `http` or `https` URL, it is absent and no default upstream (`UPSTREAM_URL` or `default_upstream_url`) is set, or the upstream host is on a blocked address (IP literal, or a name that resolves to one) and the host is not in `upstream_allow_private_hosts`. The message names no address. |
 | `400 Bad Request` | `{"error": {"code": "bad_envelope", "message": "..."}}` | `canon` not in `{0, 1}`, empty `session_id`, invalid base64 in `media[].data_b64`, or `media[].sha256` mismatch against decoded bytes, or `stream: false` on the delta route (`"stream must be true"`). |
 | `409 Conflict` | `{"error": {"code": "turn_in_flight", "type": "delta_conflict"}, "prefix_len": N}` | Another turn is currently in flight for `session_id`. |
 | `409 Conflict` | `{"error": {"code": "prefix_mismatch", "type": "delta_conflict"}, "prefix_len": N}` | `prefix_len` exceeds stored session length or `prefix_hash` differs from stored prefix hash. A 409 never holds `prefix_hash`: it is the only check on continue. |
@@ -234,8 +234,8 @@ Upstream streaming runs inside a spawned Tokio task writing to a bounded `mpsc::
 | `502 Bad Gateway` | `{"error": {"code": "upstream_unreachable", "message": "upstream is unreachable"}}` | The connect to the resolved upstream failed (on `passthrough` or `delta`). `delta` releases `in_flight` and disarms `InFlightGuard`. The reply holds no URL and no `reqwest` text: the detail goes to stderr only. |
 | `504 Gateway Timeout` | `{"error": {"code": "upstream_timeout", "message": "upstream timed out"}}` | The upstream sent no response headers in time (idle or total timeout). |
 | `502 Bad Gateway` | `{"error": {"code": "upstream_error", "message": "upstream failed"}}` | Any other send failure. |
-| `200` SSE, then error | `data: {"error": {"code": "upstream_timeout" \| "upstream_too_large" \| "upstream_error", "message": "upstream stream failed"}}` | The delta stream failed after the headers: a timeout, a cap (line, reply size, tool call index), or a broken upstream stream. No `delta.done`, no commit, `in_flight` cleared. |
-| Upstream non-2xx | Raw upstream status and body text | The resolved upstream returned a non-2xx status. `delta` releases `in_flight`, disarms `InFlightGuard`, and forwards `(status, text)`. |
+| `200` SSE, then error | `data: {"error": {"code": "upstream_timeout" \| "upstream_too_large" \| "upstream_error", "message": "upstream stream failed"}}` | The delta stream failed after the headers: a timeout, a cap (line, reply size, tool call index), or a broken upstream stream. No `delta.done`, no commit. `in_flight` is cleared before the error event, so a retry right after it does not get 409 `turn_in_flight`. |
+| Upstream non-2xx | `{"error": {"code", "type": "upstream_error", "message", "upstream_status": <n>}}` | Both routes. A 4xx or 5xx keeps its status and `retry-after`, because the client classifies by them (429 rate limit, 401 auth, 400 or 413 context length, 5xx overload). Any other status (a redirect) gets 502. `code` is the provider `error.code` or `error.type` when it is a short word and not a proxy code, else `upstream_error`. `message` is the provider `error.message` cut to 1 KiB, else `upstream returned <n>`. The proxy reads at most 64 KiB of the body in at most 5 s, logs 1 KiB with the client key redacted, and drops the rest. |
 
 Axum also rejects payloads larger than `MAX_BODY_MB` with `413 Payload Too Large` and malformed JSON envelopes before `delta` runs.
 
@@ -254,10 +254,10 @@ Axum also rejects payloads larger than `MAX_BODY_MB` with `413 Payload Too Large
 | `SESSION_TTL_SECS` | `86400` | Idle session TTL in seconds (24 hours), and the maximum for `x-delta-session-ttl`. Each session keeps its own TTL. In-flight sessions are never evicted. |
 | `MEDIA_TTL_SECS` | `86400` | Media cache entry TTL in seconds (24 hours), and the maximum for `x-delta-media-ttl`. Each entry keeps its own TTL. |
 | `MEDIA_CAP_MB` | `256` | Maximum total cached media size in MiB before LRU eviction. |
-| `UPSTREAM_IDLE_TIMEOUT_SECS` | `120` | Longest wait for the next upstream bytes (headers or a body chunk). A stall ends the delta stream with an SSE error event `upstream_timeout`, and nothing is committed. |
-| `UPSTREAM_TOTAL_TIMEOUT_SECS` | `900` | Longest time for one upstream request, from connect to the last byte. Same failure as the idle timeout. |
+| `UPSTREAM_IDLE_TIMEOUT_SECS` | `300` | Longest wait for the next upstream bytes (headers or a body chunk). 300 s leaves room for a reasoning model that sends nothing before its first token. A stall ends the delta stream with an SSE error event `upstream_timeout`, and nothing is committed. |
+| `UPSTREAM_TOTAL_TIMEOUT_SECS` | `900` | Longest time for one upstream request, from connect to the last byte, on the delta and the passthrough route. Same failure as the idle timeout. |
 | `MAX_RESPONSE_MB` | `64` | Cap on the bytes of one upstream reply on the delta route. Over the cap: SSE error event `upstream_too_large`, no commit. |
-| `UPSTREAM_ALLOW_PRIVATE` | `false` | `true` allows an upstream on a loopback, private, link-local or other blocked address (self-host). See "Upstream address guard". |
+| `UPSTREAM_ALLOW_PRIVATE_HOSTS` | empty | Comma list of exact hosts (`host` matches every port, `host:port` one port) that may be on a loopback, private, link-local or other blocked address (self-host). Every other host keeps the guard. See "Upstream address guard". The old `UPSTREAM_ALLOW_PRIVATE` refuses to start. |
 
 ### Request and Response Headers
 
