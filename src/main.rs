@@ -32,7 +32,9 @@
 //! `$HOME/.minimal-agent/delta-proxy/`. Files are JSONC (comments and
 //! trailing commas allowed). Invalid JSONC: the proxy does not start.
 //! - `config.jsonc` (0600): `port`, `default_upstream_url`, `upstream_key`,
-//!   `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `media_cap_mb`.
+//!   `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `media_cap_mb`,
+//!   `upstream_idle_timeout_secs`, `upstream_total_timeout_secs`,
+//!   `max_response_mb`, `upstream_allow_private`.
 //!   Precedence: env var, then config.jsonc, then default. Unknown field: warning.
 //! - `keys/proxy-keys.jsonc` (0600):
 //!   `{"keys": [{"name": "laptop", "key": "<hex>", "enabled": true}]}`.
@@ -52,7 +54,15 @@
 //! - `UPSTREAM_KEY`: upstream bearer key, used only when the client sends no
 //!   `Authorization` and no `X-Delta-Upstream`.
 //! - `PORT` (8787), `MAX_BODY_MB` (16), `SESSION_TTL_SECS` (86400),
-//!   `MEDIA_TTL_SECS` (86400), `MEDIA_CAP_MB` (256).
+//!   `MEDIA_TTL_SECS` (86400), `MEDIA_CAP_MB` (256),
+//!   `UPSTREAM_IDLE_TIMEOUT_SECS` (120), `UPSTREAM_TOTAL_TIMEOUT_SECS` (900),
+//!   `MAX_RESPONSE_MB` (64), `UPSTREAM_ALLOW_PRIVATE` (false).
+//!
+//! Upstream guard: a host on a loopback, private, link-local or other
+//! internal address gets 400 `bad_upstream` (see `upstream::is_blocked_ip`),
+//! unless `upstream_allow_private` is on. Upstream failures map to fixed
+//! codes, and a delta stream that fails sends one SSE error event and
+//! commits nothing.
 
 mod auth;
 mod config;

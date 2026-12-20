@@ -20,7 +20,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, wi
 
 | Path | Mode | Content |
 | --- | --- | --- |
-| `config.jsonc` | `0600` | Optional settings: `port`, `default_upstream_url`, `upstream_key`, `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `media_cap_mb`. |
+| `config.jsonc` | `0600` | Optional settings: `port`, `default_upstream_url`, `upstream_key`, `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `media_cap_mb`, `upstream_idle_timeout_secs`, `upstream_total_timeout_secs`, `max_response_mb`, `upstream_allow_private`. |
 | `keys/proxy-keys.jsonc` | `0600` | Proxy keys: `{"keys": [{"name": "laptop", "key": "<hex>", "enabled": true}]}`. Make a key with `openssl rand -hex 32`. |
 | `logs/` | `0700` | The service (launchd or systemd) writes stdout and stderr here. |
 
@@ -36,21 +36,41 @@ Files are JSONC (comments and trailing commas are allowed). At startup the proxy
 | `UPSTREAM_URL` | none (no built-in default) | Default upstream when a request has no `X-Delta-Upstream`. A base URL gets `/chat/completions` appended. With no default, a request without `X-Delta-Upstream` gets 400 `bad_upstream`. |
 | `UPSTREAM_KEY` | none | Upstream bearer token (empty is treated as unset). Used only when the client sends no `Authorization` and no `X-Delta-Upstream`. |
 | `MAX_BODY_MB` | `16` | Decompressed request body cap in MiB (after gzip decompression). |
-| `SESSION_TTL_SECS` | `86400` | Default idle session lifetime in seconds. Active in-flight sessions are not evicted. |
-| `MEDIA_TTL_SECS` | `86400` | Default media cache entry lifetime in seconds. |
+| `SESSION_TTL_SECS` | `86400` | Idle session lifetime in seconds, and the maximum for `x-delta-session-ttl`. Active in-flight sessions are not evicted. |
+| `MEDIA_TTL_SECS` | `86400` | Media cache entry lifetime in seconds, and the maximum for `x-delta-media-ttl`. |
 | `MEDIA_CAP_MB` | `256` | Media cache LRU byte cap in MiB. |
+| `UPSTREAM_IDLE_TIMEOUT_SECS` | `120` | Longest wait for the next upstream bytes (headers or a body chunk). A stall ends the delta stream with an SSE error event `upstream_timeout`, and nothing is committed. |
+| `UPSTREAM_TOTAL_TIMEOUT_SECS` | `900` | Longest time for one upstream request, from connect to the last byte. Same failure as the idle timeout. |
+| `MAX_RESPONSE_MB` | `64` | Cap on the bytes of one upstream reply on the delta route. Over the cap: SSE error event `upstream_too_large`, no commit. |
+| `UPSTREAM_ALLOW_PRIVATE` | `false` | `true` allows an upstream on a loopback, private, link-local or other blocked address (self-host). See "Upstream address guard". |
 
 ## Headers
 
 | Header | Direction | Default / Rule | Meaning |
 | --- | --- | --- | --- |
 | `X-Delta-Proxy-Key` | Request | Required, except `GET /healthz` | A proxy key. A missing or wrong key gets 401 `unauthorized`. |
-| `X-Delta-Upstream` | Request | `UPSTREAM_URL` | Upstream for this request, `http` or `https` only. A base URL (`https://api.openai.com/v1`) gets `/chat/completions` appended. Invalid, or absent with no default: 400 `bad_upstream`. |
+| `X-Delta-Upstream` | Request | `UPSTREAM_URL` | Upstream for this request, `http` or `https` only. A base URL (`https://api.openai.com/v1`) gets `/chat/completions` appended. Invalid, absent with no default, or on a blocked address: 400 `bad_upstream`. |
 | `Authorization` | Request | Optional | Forwarded to upstream unchanged. With no client `Authorization` and no `X-Delta-Upstream`, the proxy sends `UPSTREAM_KEY`. |
 | `Content-Encoding` | Request | Optional (`gzip`) | Gzip-encoded bodies decompress automatically before body limit checks. |
-| `x-delta-session-ttl` | Request | `SESSION_TTL_SECS` | Per-request idle session lifetime in seconds (clamped to 1 s to 30 days). |
-| `x-delta-media-ttl` | Request | `MEDIA_TTL_SECS` | Per-request media cache lifetime in seconds (clamped to 1 s to 30 days). |
+| `x-delta-session-ttl` | Request | `SESSION_TTL_SECS` | Idle lifetime in seconds of the session of this request only, clamped to 60 s .. `SESSION_TTL_SECS`. It never changes the lifetime of another session. |
+| `x-delta-media-ttl` | Request | `MEDIA_TTL_SECS` | Lifetime in seconds of the media entries that this request writes or uses, clamped to 60 s .. `MEDIA_TTL_SECS`. |
 | `x-delta-proxy` | Response | `1` | Added to streaming responses from passthrough and delta routes. |
+
+## Upstream address guard
+
+The proxy works with any provider endpoint and credential, so it has no host allowlist. It blocks by address class instead. A DNS resolver inside the HTTP client refuses a host name when any of its addresses is loopback, private (RFC 1918), link-local (with `169.254.169.254`), CGNAT `100.64.0.0/10`, unspecified, multicast, broadcast or reserved, unique-local `fc00::/7`, IPv6 link-local or site-local, or an IPv4 form of one of these inside IPv6. The HTTP client connects only to the checked addresses. An IP literal host (`http://10.0.0.1/v1`) is checked before the request. Both cases get 400 `bad_upstream` with a generic message. The proxy does not follow redirects and ignores `HTTP_PROXY`. Set `upstream_allow_private` (or `UPSTREAM_ALLOW_PRIVATE=true`) to allow these addresses, for example for a model server on the LAN.
+
+## Upstream limits
+
+| Limit | Value | When over |
+| --- | --- | --- |
+| Tool calls in one assistant message (`tool_calls[].index`) | 128 | SSE error event `upstream_error`, no commit |
+| One upstream SSE line | 1 MiB | SSE error event `upstream_too_large`, no commit |
+| One upstream reply (delta route) | `MAX_RESPONSE_MB` | SSE error event `upstream_too_large`, no commit |
+| Idle time between upstream bytes | `UPSTREAM_IDLE_TIMEOUT_SECS` | SSE error event `upstream_timeout`, no commit |
+| One upstream request | `UPSTREAM_TOTAL_TIMEOUT_SECS` | SSE error event `upstream_timeout`, no commit |
+
+A delta stream that fails sends one `data: {"error": {"code": "...", "message": "upstream stream failed"}}` event, then ends with a transport error and no `delta.done`. The session keeps its last committed turn and is not in flight.
 
 ## Build and Run
 

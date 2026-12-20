@@ -193,7 +193,7 @@ Each `MediaEntry` stores `{ data_url, bytes: data_url.len(), last_used: Instant 
 Inside the `App.media` lock on each `delta` request:
 
 1. Ingest all pre-validated items from `req.media` with `last_used = now`.
-2. Evict expired entries (`now_expired(e.last_used, media_ttl)`) first, so expired items are never resurrected by a cache hit.
+2. Evict expired entries (`now_expired(e.last_used, e.ttl)`, each entry with its own TTL) first, so expired items are never resurrected by a cache hit.
 3. Refresh `entry.last_used = now` for every hash in `referenced_hashes` (`collect_image_ref_hashes(&req.messages)`) before LRU eviction, protecting active references from eviction under cap pressure.
 4. Evict the least-recently-used entry (`min_by_key(|(_, e)| e.last_used)`) repeatedly until total `bytes <= media_cap_bytes` (default `256` MiB).
 5. Clone only the entries present in `referenced_hashes` into a local `referenced_media` map (updating `last_used`), avoiding full-cache copies and avoiding holding `App.media` during session expansion.
@@ -212,7 +212,7 @@ Upstream streaming runs inside a spawned Tokio task writing to a bounded `mpsc::
 1. Lazy initialization: `ensure_assistant()` creates `{"role": role, "content": ""}` only when non-empty `content`, non-empty `reasoning_content`, or a non-empty `tool_calls` array arrives. An empty stream yields `None` and appends no message.
 2. `role`: updates only when `delta.role` is a non-empty string.
 3. `content` and `reasoning_content`: concatenate non-empty string deltas. `reasoning_content` is added to the JSON object only when seen.
-4. `tool_calls`: grows the array by `call.index` (default `0`) with `{"id":"","type":"function","function":{"name":"","arguments":""}}`. Empty strings in `id`, `type`, `function.name`, and `function.arguments` are ignored via `.filter(|s| !s.is_empty())` so follow-up streaming chunks cannot overwrite `id` or `type` with `""`.
+4. `tool_calls`: an `index` of 128 or more ends the stream with an error and no commit. Else it grows the array by `call.index` (default `0`) with `{"id":"","type":"function","function":{"name":"","arguments":""}}`. Empty strings in `id`, `type`, `function.name`, and `function.arguments` are ignored via `.filter(|s| !s.is_empty())` so follow-up streaming chunks cannot overwrite `id` or `type` with `""`.
 
 `delta.done` newline framing protects SSE parsers when upstream omits trailing blank lines after `data: [DONE]`:
 
@@ -225,13 +225,16 @@ Upstream streaming runs inside a spawned Tokio task writing to a bounded `mpsc::
 | HTTP Status | Body Shape | Trigger |
 | --- | --- | --- |
 | `401 Unauthorized` | `{"error": {"code": "unauthorized", "message": "..."}}` | `X-Delta-Proxy-Key` is missing, empty or wrong, on any route except `GET /healthz`. Keys are compared by sha256, in constant time. |
-| `400 Bad Request` | `{"error": {"code": "bad_upstream", "message": "..."}}` | `X-Delta-Upstream` is not a valid `http` or `https` URL, or it is absent and no default upstream (`UPSTREAM_URL` or `default_upstream_url`) is set. |
-| `400 Bad Request` | `{"error": {"code": "bad_envelope", "message": "..."}}` | `canon` not in `{0, 1}`, empty `session_id`, invalid base64 in `media[].data_b64`, or `media[].sha256` mismatch against decoded bytes. |
-| `409 Conflict` | `{"error": {"code": "turn_in_flight", "type": "delta_conflict"}, "prefix_hash": "...", "prefix_len": N}` | Another turn is currently in flight for `session_id`. |
-| `409 Conflict` | `{"error": {"code": "prefix_mismatch", "type": "delta_conflict"}, "prefix_hash": "...", "prefix_len": N}` | `prefix_len` exceeds stored session length or `prefix_hash` differs from stored prefix hash. |
+| `400 Bad Request` | `{"error": {"code": "bad_upstream", "message": "..."}}` | `X-Delta-Upstream` is not a valid `http` or `https` URL, it is absent and no default upstream (`UPSTREAM_URL` or `default_upstream_url`) is set, or the upstream host is on a blocked address (IP literal, or a name that resolves to one) and `upstream_allow_private` is off. The message names no address. |
+| `400 Bad Request` | `{"error": {"code": "bad_envelope", "message": "..."}}` | `canon` not in `{0, 1}`, empty `session_id`, invalid base64 in `media[].data_b64`, or `media[].sha256` mismatch against decoded bytes, or `stream: false` on the delta route (`"stream must be true"`). |
+| `409 Conflict` | `{"error": {"code": "turn_in_flight", "type": "delta_conflict"}, "prefix_len": N}` | Another turn is currently in flight for `session_id`. |
+| `409 Conflict` | `{"error": {"code": "prefix_mismatch", "type": "delta_conflict"}, "prefix_len": N}` | `prefix_len` exceeds stored session length or `prefix_hash` differs from stored prefix hash. A 409 never holds `prefix_hash`: it is the only check on continue. |
 | `409 Conflict` | `{"error": {"code": "session_unknown", "type": "delta_conflict"}}` | `session_id` is absent (or expired) and request supplied `prefix_len > 0` or non-empty `prefix_hash`. |
 | `422 Unprocessable Entity` | `{"error": {"code": "media_missing", "message": "..."}}` | An `image_ref` lacks a non-empty `sha256`, or the hash is absent from the media cache. |
-| `502 Bad Gateway` | `{"error": {"message": "upstream: ...", "type": "upstream_error"}}` | `reqwest` failed to reach the resolved upstream (on `passthrough` or `delta`). `delta` releases `in_flight` and disarms `InFlightGuard`. |
+| `502 Bad Gateway` | `{"error": {"code": "upstream_unreachable", "message": "upstream is unreachable"}}` | The connect to the resolved upstream failed (on `passthrough` or `delta`). `delta` releases `in_flight` and disarms `InFlightGuard`. The reply holds no URL and no `reqwest` text: the detail goes to stderr only. |
+| `504 Gateway Timeout` | `{"error": {"code": "upstream_timeout", "message": "upstream timed out"}}` | The upstream sent no response headers in time (idle or total timeout). |
+| `502 Bad Gateway` | `{"error": {"code": "upstream_error", "message": "upstream failed"}}` | Any other send failure. |
+| `200` SSE, then error | `data: {"error": {"code": "upstream_timeout" \| "upstream_too_large" \| "upstream_error", "message": "upstream stream failed"}}` | The delta stream failed after the headers: a timeout, a cap (line, reply size, tool call index), or a broken upstream stream. No `delta.done`, no commit, `in_flight` cleared. |
 | Upstream non-2xx | Raw upstream status and body text | The resolved upstream returned a non-2xx status. `delta` releases `in_flight`, disarms `InFlightGuard`, and forwards `(status, text)`. |
 
 Axum also rejects payloads larger than `MAX_BODY_MB` with `413 Payload Too Large` and malformed JSON envelopes before `delta` runs.
@@ -248,18 +251,22 @@ Axum also rejects payloads larger than `MAX_BODY_MB` with `413 Payload Too Large
 | `UPSTREAM_URL` | unset (no built-in default) | Default upstream when `X-Delta-Upstream` is absent. A base URL gets `/chat/completions` appended. |
 | `UPSTREAM_KEY` | unset | Upstream bearer token. Empty string is treated as unset. Sent as `Authorization: Bearer <UPSTREAM_KEY>` only when the client sends no `Authorization` and no `X-Delta-Upstream`. |
 | `MAX_BODY_MB` | `16` | Maximum decompressed request body size in MiB (`DefaultBodyLimit`). |
-| `SESSION_TTL_SECS` | `86400` | Default idle session TTL in seconds (24 hours). In-flight sessions are never evicted. |
-| `MEDIA_TTL_SECS` | `86400` | Default media cache entry TTL in seconds (24 hours). |
+| `SESSION_TTL_SECS` | `86400` | Idle session TTL in seconds (24 hours), and the maximum for `x-delta-session-ttl`. Each session keeps its own TTL. In-flight sessions are never evicted. |
+| `MEDIA_TTL_SECS` | `86400` | Media cache entry TTL in seconds (24 hours), and the maximum for `x-delta-media-ttl`. Each entry keeps its own TTL. |
 | `MEDIA_CAP_MB` | `256` | Maximum total cached media size in MiB before LRU eviction. |
+| `UPSTREAM_IDLE_TIMEOUT_SECS` | `120` | Longest wait for the next upstream bytes (headers or a body chunk). A stall ends the delta stream with an SSE error event `upstream_timeout`, and nothing is committed. |
+| `UPSTREAM_TOTAL_TIMEOUT_SECS` | `900` | Longest time for one upstream request, from connect to the last byte. Same failure as the idle timeout. |
+| `MAX_RESPONSE_MB` | `64` | Cap on the bytes of one upstream reply on the delta route. Over the cap: SSE error event `upstream_too_large`, no commit. |
+| `UPSTREAM_ALLOW_PRIVATE` | `false` | `true` allows an upstream on a loopback, private, link-local or other blocked address (self-host). See "Upstream address guard". |
 
 ### Request and Response Headers
 
 | Header | Direction | Default / Rule | Meaning |
 | --- | --- | --- | --- |
 | `X-Delta-Proxy-Key` | Request | Required, except `GET /healthz` | Proxy key. Missing or wrong: 401 `unauthorized`. Never forwarded. |
-| `X-Delta-Upstream` | Request | `UPSTREAM_URL` | Upstream for this request (`http` or `https`). Invalid, or absent with no default: 400 `bad_upstream`. Never forwarded. |
+| `X-Delta-Upstream` | Request | `UPSTREAM_URL` | Upstream for this request (`http` or `https`). Invalid, absent with no default, or on a blocked address: 400 `bad_upstream`. Never forwarded. |
 | `Authorization` | Request | Optional | Forwarded to upstream unchanged. Sessions and media are scoped by a tenant id: sha256 of the resolved upstream URL and this value. |
 | `Content-Encoding` | Request | Optional (`gzip`) | Gzip bodies are decompressed by `RequestDecompressionLayer` before `DefaultBodyLimit`. |
-| `x-delta-session-ttl` | Request | `SESSION_TTL_SECS` | Per-request idle session TTL override in seconds, clamped to `1..=2592000` (1 s to 30 days). |
-| `x-delta-media-ttl` | Request | `MEDIA_TTL_SECS` | Per-request media TTL override in seconds, clamped to `1..=2592000` (1 s to 30 days). |
+| `x-delta-session-ttl` | Request | `SESSION_TTL_SECS` | TTL in seconds of the session of this request only, stored in the session, clamped to `60..=SESSION_TTL_SECS`. The sweep uses the TTL of each session, so one client cannot evict another. |
+| `x-delta-media-ttl` | Request | `MEDIA_TTL_SECS` | TTL in seconds of the media entries that this request writes or uses, stored in each entry, clamped to `60..=MEDIA_TTL_SECS`. |
 | `x-delta-proxy` | Response | `1` | Set on streaming responses from both `/v1/chat/completions` and `/v1/delta/chat/completions`. |
