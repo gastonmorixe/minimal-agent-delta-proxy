@@ -9,6 +9,56 @@
 //! - `GET /healthz`: health check.
 //! - `POST /v1/chat/completions`: plain passthrough to the upstream.
 //! - `POST /v1/delta/chat/completions`: delta envelope (see RESEARCH.md).
+//!
+//! The proxy works with any OpenAI-compatible provider and credential.
+//!
+//! Request headers:
+//! - `X-Delta-Proxy-Key: <key>`: required on every route except
+//!   `GET /healthz`. A missing or wrong key gets 401 `unauthorized`. The
+//!   proxy compares the sha256 of the keys, in constant time.
+//! - `X-Delta-Upstream: <url>`: the upstream for this request. A base URL
+//!   (`https://api.openai.com/v1`) gets `/chat/completions` appended. A full
+//!   URL that ends in `/chat/completions` is used as is. Only `http` and
+//!   `https`. Absent: the default upstream. No default: 400 `bad_upstream`.
+//! - `Authorization`: forwarded upstream unchanged. `X-Delta-*` headers are
+//!   never forwarded.
+//!
+//! Sessions and media are scoped by a tenant id:
+//! sha256(resolved upstream URL + "\n" + client Authorization value). A
+//! different credential or upstream cannot read or extend a session, or use
+//! media, of another tenant.
+//!
+//! Home dir (see `home.rs`): `DELTA_PROXY_HOME`, default
+//! `$HOME/.minimal-agent/delta-proxy/`. Files are JSONC (comments and
+//! trailing commas allowed). Invalid JSONC: the proxy does not start.
+//! - `config.jsonc` (0600): `port`, `default_upstream_url`, `upstream_key`,
+//!   `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `media_cap_mb`.
+//!   Precedence: env var, then config.jsonc, then default. Unknown field: warning.
+//! - `keys/proxy-keys.jsonc` (0600):
+//!   `{"keys": [{"name": "laptop", "key": "<hex>", "enabled": true}]}`.
+//!   `enabled` defaults to true. `name` is for logs only.
+//! - `logs/`: the LaunchAgent writes stdout and stderr here.
+//!
+//! At startup the proxy makes missing dirs (0700), writes a commented
+//! template for each missing file (0600), and sets a key file or config
+//! file that group or world can access to 0600, with a warning.
+//!
+//! Env vars (each wins over config.jsonc):
+//! - `DELTA_PROXY_HOME`: the home dir.
+//! - `DELTA_PROXY_KEY`: comma-separated proxy keys, merged with the key file.
+//!   No key from either source: every request except healthz gets 401.
+//! - `UPSTREAM_URL`: default upstream when `X-Delta-Upstream` is absent
+//!   (no built-in default).
+//! - `UPSTREAM_KEY`: upstream bearer key, used only when the client sends no
+//!   `Authorization` and no `X-Delta-Upstream`.
+//! - `PORT` (8787), `MAX_BODY_MB` (16), `SESSION_TTL_SECS` (86400),
+//!   `MEDIA_TTL_SECS` (86400), `MEDIA_CAP_MB` (256).
+
+mod auth;
+mod config;
+mod home;
+mod jsonc;
+mod upstream;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -28,19 +78,13 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
-const DEFAULT_MEDIA_TTL: Duration = Duration::from_secs(24 * 3600);
-const DEFAULT_MEDIA_CAP_BYTES: usize = 256 * 1024 * 1024;
+use crate::auth::match_proxy_key;
+use crate::config::Config;
+#[cfg(test)]
+use crate::config::{DEFAULT_MEDIA_CAP_BYTES, DEFAULT_MEDIA_TTL, DEFAULT_SESSION_TTL};
+use crate::upstream::{resolve_target, scoped_key, Target};
 
-#[derive(Clone)]
-struct Config {
-    upstream_url: String,
-    upstream_key: Option<String>,
-    max_body_mb: usize,
-    session_ttl: Duration,
-    media_ttl: Duration,
-    media_cap_bytes: usize,
-}
+const PROXY_KEY_HEADER: &str = "x-delta-proxy-key";
 
 struct App {
     cfg: Config,
@@ -224,17 +268,40 @@ fn ttl_header(headers: &HeaderMap, name: &str, default: Duration) -> Duration {
         .unwrap_or(default)
 }
 
-fn auth_headers(cfg: &Config, incoming: &HeaderMap) -> HeaderMap {
-    let mut out = HeaderMap::new();
-    if let Some(key) = &cfg.upstream_key {
-        if let Ok(v) = HeaderValue::from_str(&format!("Bearer {key}")) {
-            out.insert("authorization", v);
-        }
-    } else if let Some(v) = incoming.get("authorization") {
-        out.insert("authorization", v.clone());
+fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
+    json_response(status, json!({"error": {"code": code, "message": message}}))
+}
+
+/// Middleware: every route behind it needs a valid `X-Delta-Proxy-Key`.
+/// A failure logs nothing about the presented key.
+async fn require_proxy_key(
+    State(app): State<Arc<App>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let presented = req
+        .headers()
+        .get(PROXY_KEY_HEADER)
+        .map(|v| v.as_bytes())
+        .unwrap_or(b"");
+    if match_proxy_key(&app.cfg.proxy_keys, presented).is_none() {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid X-Delta-Proxy-Key",
+        );
     }
-    out.insert("content-type", HeaderValue::from_static("application/json"));
-    out
+    next.run(req).await
+}
+
+/// Resolve the upstream for a request, or a 400 `bad_upstream` response.
+fn resolve(app: &App, headers: &HeaderMap) -> Result<Target, Response> {
+    resolve_target(
+        app.cfg.upstream_url.as_deref(),
+        app.cfg.upstream_key.as_deref(),
+        headers,
+    )
+    .map_err(|e| error_response(StatusCode::BAD_REQUEST, "bad_upstream", &e))
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -243,11 +310,14 @@ async fn healthz() -> impl IntoResponse {
 
 /// Plain passthrough: forward the body as is and stream the response back.
 async fn passthrough(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
-    let out = auth_headers(&app.cfg, &headers);
+    let target = match resolve(&app, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
     let res = app
         .http
-        .post(&app.cfg.upstream_url)
-        .headers(out)
+        .post(&target.url)
+        .headers(target.headers)
         .body(body)
         .send()
         .await;
@@ -494,6 +564,14 @@ async fn delta(
         );
     }
 
+    let target = match resolve(&app, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    // The session map and media cache keys are scoped by tenant. The client
+    // still sees its own session_id and media sha256.
+    let sid = scoped_key(&target.tenant, &req.session_id);
+
     let session_ttl = ttl_header(&headers, "x-delta-session-ttl", app.cfg.session_ttl);
     let media_ttl = ttl_header(&headers, "x-delta-media-ttl", app.cfg.media_ttl);
 
@@ -529,7 +607,7 @@ async fn delta(
         let now = Instant::now();
         for (sha, data_url) in validated_media {
             media.insert(
-                sha,
+                scoped_key(&target.tenant, &sha),
                 MediaEntry {
                     bytes: data_url.len(),
                     data_url,
@@ -541,7 +619,7 @@ async fn delta(
         media.retain(|_, e| !now_expired(e.last_used, media_ttl));
         // Refresh last_used on referenced hits before LRU cap eviction.
         for hash in &referenced_hashes {
-            if let Some(entry) = media.get_mut(hash) {
+            if let Some(entry) = media.get_mut(&scoped_key(&target.tenant, hash)) {
                 entry.last_used = now;
             }
         }
@@ -560,7 +638,7 @@ async fn delta(
         }
         // Copy only the entries referenced by this request.
         for hash in &referenced_hashes {
-            if let Some(entry) = media.get_mut(hash) {
+            if let Some(entry) = media.get_mut(&scoped_key(&target.tenant, hash)) {
                 entry.last_used = Instant::now();
                 referenced_media.insert(hash.clone(), entry.clone());
             }
@@ -573,7 +651,7 @@ async fn delta(
         let mut session_guard = app.sessions.lock().await;
         session_guard.retain(|_, s| !now_expired(s.last_used, session_ttl) || s.in_flight);
 
-        match session_guard.get_mut(&req.session_id) {
+        match session_guard.get_mut(&sid) {
             Some(s) if !req.prefix_hash.is_empty() || req.prefix_len > 0 => {
                 if s.in_flight {
                     return conflict("turn_in_flight", Some(s));
@@ -627,7 +705,7 @@ async fn delta(
                     }
                 };
                 session_guard.insert(
-                    req.session_id.clone(),
+                    sid.clone(),
                     Session {
                         messages: Vec::new(),
                         prefix_hash: String::new(),
@@ -638,7 +716,7 @@ async fn delta(
                 full = tail;
             }
         }
-        InFlightGuard::new(app.clone(), req.session_id.clone())
+        InFlightGuard::new(app.clone(), sid.clone())
     };
 
     // 3. Build the upstream body.
@@ -653,18 +731,17 @@ async fn delta(
     let body_str = serde_json::to_string(&Value::Object(body)).unwrap();
 
     // 4. Forward and stream, then commit.
-    let out = auth_headers(&app.cfg, &headers);
     let res = app
         .http
-        .post(&app.cfg.upstream_url)
-        .headers(out)
+        .post(&target.url)
+        .headers(target.headers)
         .body(body_str)
         .send()
         .await;
     let r = match res {
         Ok(r) => r,
         Err(e) => {
-            release(&app, &req.session_id).await;
+            release(&app, &sid).await;
             guard.disarm();
             return json_response(
                 StatusCode::BAD_GATEWAY,
@@ -675,13 +752,12 @@ async fn delta(
     if !r.status().is_success() {
         let status = r.status();
         let text = r.text().await.unwrap_or_default();
-        release(&app, &req.session_id).await;
+        release(&app, &sid).await;
         guard.disarm();
         return (status, text).into_response();
     }
 
     let app2 = app.clone();
-    let sid = req.session_id.clone();
     let turn_id = req.turn_id.clone();
     let stream = r.bytes_stream();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
@@ -814,58 +890,59 @@ async fn release(app: &Arc<App>, sid: &str) {
 
 fn build_router(app: Arc<App>) -> Router {
     let max_body = app.cfg.max_body_mb * 1024 * 1024;
-    Router::new()
-        .route("/healthz", get(healthz))
+    let protected = Router::new()
         .route("/v1/chat/completions", post(passthrough))
         .route("/v1/delta/chat/completions", post(delta))
+        .route_layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            require_proxy_key,
+        ));
+    Router::new()
+        .route("/healthz", get(healthz))
+        .merge(protected)
         .layer(axum::extract::DefaultBodyLimit::max(max_body))
         .layer(tower_http::decompression::RequestDecompressionLayer::new())
         .with_state(app)
 }
 
+/// Resolve the home dir, make its layout, and load the config. Prints each
+/// startup note. Never prints a key value.
+fn startup(env: &dyn Fn(&str) -> Option<String>) -> Result<(Config, u16), String> {
+    let home_dir = home::resolve_home(env)?;
+    eprintln!("delta-proxy home: {}", home_dir.display());
+    for note in home::init_home(&home_dir)? {
+        eprintln!("delta-proxy: {note}");
+    }
+    let (cfg, port, notes) = config::load_config(&home_dir, env)?;
+    for note in notes {
+        eprintln!("delta-proxy: {note}");
+    }
+    if let Some(u) = &cfg.upstream_url {
+        eprintln!("delta-proxy: default upstream {u}");
+    }
+    Ok((cfg, port))
+}
+
 #[tokio::main]
 async fn main() {
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(8787);
-    let upstream_url = std::env::var("UPSTREAM_URL")
-        .unwrap_or_else(|_| "https://inference.compute.cheap/v1/chat/completions".to_string());
-    let upstream_key = std::env::var("UPSTREAM_KEY").ok().filter(|k| !k.is_empty());
-    let max_body_mb: usize = std::env::var("MAX_BODY_MB")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(16);
-    let session_ttl = std::env::var("SESSION_TTL_SECS")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_SESSION_TTL);
-    let media_ttl = std::env::var("MEDIA_TTL_SECS")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_MEDIA_TTL);
-    let media_cap_bytes = std::env::var("MEDIA_CAP_MB")
-        .ok()
-        .and_then(|p| p.parse::<usize>().ok())
-        .map(|m| m * 1024 * 1024)
-        .unwrap_or(DEFAULT_MEDIA_CAP_BYTES);
+    let env = |k: &str| std::env::var(k).ok();
+    let (cfg, port) = match startup(&env) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("delta-proxy: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        // Never follow an upstream redirect: it could carry Authorization elsewhere.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("http client");
 
     let app = Arc::new(App {
-        cfg: Config {
-            upstream_url,
-            upstream_key,
-            max_body_mb,
-            session_ttl,
-            media_ttl,
-            media_cap_bytes,
-        },
+        cfg,
         http,
         sessions: Mutex::new(HashMap::new()),
         media: Mutex::new(HashMap::new()),
@@ -882,15 +959,32 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::ProxyKey;
+    use crate::upstream::tenant_id;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    const TEST_KEY: &str = "test-key";
+
     fn make_app(upstream_url: String, media_cap_bytes: usize) -> Arc<App> {
+        make_app_with_keys(
+            upstream_url,
+            media_cap_bytes,
+            vec![ProxyKey::new("test", TEST_KEY)],
+        )
+    }
+
+    fn make_app_with_keys(
+        upstream_url: String,
+        media_cap_bytes: usize,
+        proxy_keys: Vec<ProxyKey>,
+    ) -> Arc<App> {
         Arc::new(App {
             cfg: Config {
-                upstream_url,
+                upstream_url: Some(upstream_url),
                 upstream_key: None,
+                proxy_keys,
                 max_body_mb: 16,
                 session_ttl: DEFAULT_SESSION_TTL,
                 media_ttl: DEFAULT_MEDIA_TTL,
@@ -900,6 +994,23 @@ mod tests {
             sessions: Mutex::new(HashMap::new()),
             media: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// A client that sends the valid test proxy key on every request.
+    fn test_client() -> reqwest::Client {
+        let mut h = HeaderMap::new();
+        h.insert(PROXY_KEY_HEADER, HeaderValue::from_static(TEST_KEY));
+        reqwest::Client::builder()
+            .default_headers(h)
+            .build()
+            .unwrap()
+    }
+
+    /// The session or media map key of `id` for a request with no
+    /// Authorization and no X-Delta-Upstream.
+    fn tkey(app: &App, id: &str) -> String {
+        let url = app.cfg.upstream_url.as_deref().unwrap();
+        scoped_key(&tenant_id(url, b""), id)
     }
 
     async fn spawn_proxy(app: Arc<App>) -> String {
@@ -1154,7 +1265,7 @@ mod tests {
         let (upstream_url, recorded) = spawn_scripted_upstream(vec![sse1, sse2]).await;
         let app = make_app(upstream_url, DEFAULT_MEDIA_CAP_BYTES);
         let base = spawn_proxy(app).await;
-        let client = reqwest::Client::new();
+        let client = test_client();
 
         let raw = b"png-image-payload";
         let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
@@ -1254,7 +1365,7 @@ mod tests {
         let (upstream_url, recorded) = spawn_scripted_upstream(vec![sse1, sse2]).await;
         let app = make_app(upstream_url, DEFAULT_MEDIA_CAP_BYTES);
         let base = spawn_proxy(app).await;
-        let client = reqwest::Client::new();
+        let client = test_client();
 
         let r1 = client
             .post(format!("{base}/v1/delta/chat/completions"))
@@ -1327,7 +1438,7 @@ mod tests {
             spawn_scripted_upstream(vec![sse_reasoning, sse_followup, sse_empty]).await;
         let app = make_app(upstream_url, DEFAULT_MEDIA_CAP_BYTES);
         let base = spawn_proxy(app).await;
-        let client = reqwest::Client::new();
+        let client = test_client();
 
         // Reasoning turn 1 -> turn 2 verifies stored reasoning_content.
         let r1 = client
@@ -1442,7 +1553,7 @@ mod tests {
             DEFAULT_MEDIA_CAP_BYTES,
         );
         let base = spawn_proxy(app.clone()).await;
-        let client = reqwest::Client::new();
+        let client = test_client();
 
         // Turn 1 succeeds.
         let r1 = client
@@ -1496,14 +1607,21 @@ mod tests {
 
         // Give the background task a brief moment to release in_flight.
         for _ in 0..50 {
-            if !app.sessions.lock().await.get("sess-err").unwrap().in_flight {
+            if !app
+                .sessions
+                .lock()
+                .await
+                .get(&tkey(&app, "sess-err"))
+                .unwrap()
+                .in_flight
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         {
             let sessions = app.sessions.lock().await;
-            let s = sessions.get("sess-err").unwrap();
+            let s = sessions.get(&tkey(&app, "sess-err")).unwrap();
             assert!(!s.in_flight, "in_flight must be cleared after stream error");
             assert_eq!(
                 s.messages.len(),
@@ -1568,7 +1686,7 @@ mod tests {
             DEFAULT_MEDIA_CAP_BYTES,
         );
         let base = spawn_proxy(app.clone()).await;
-        let client = reqwest::Client::new();
+        let client = test_client();
 
         let resp = client
             .post(format!("{base}/v1/delta/chat/completions"))
@@ -1591,7 +1709,7 @@ mod tests {
 
         let mut cleared = false;
         for _ in 0..100 {
-            if let Some(sess) = app.sessions.lock().await.get("sess-abort") {
+            if let Some(sess) = app.sessions.lock().await.get(&tkey(&app, "sess-abort")) {
                 if !sess.in_flight {
                     cleared = true;
                     break;
@@ -1601,7 +1719,7 @@ mod tests {
         }
         assert!(cleared, "in_flight must be cleared after client disconnect");
         let sessions = app.sessions.lock().await;
-        let sess = sessions.get("sess-abort").unwrap();
+        let sess = sessions.get(&tkey(&app, "sess-abort")).unwrap();
         assert!(
             sess.messages.is_empty(),
             "aborted turn must not commit messages"
@@ -1616,7 +1734,7 @@ mod tests {
         let (upstream_url, _) = spawn_scripted_upstream(vec![sse]).await;
         let app = make_app(upstream_url, DEFAULT_MEDIA_CAP_BYTES);
         let base = spawn_proxy(app).await;
-        let client = reqwest::Client::new();
+        let client = test_client();
 
         // 409 session_unknown
         let r = client
@@ -1757,7 +1875,7 @@ mod tests {
         {
             let mut m = app.media.lock().await;
             m.insert(
-                sha1.clone(),
+                tkey(&app, &sha1),
                 MediaEntry {
                     bytes: url1.len(),
                     data_url: url1,
@@ -1765,7 +1883,7 @@ mod tests {
                 },
             );
             m.insert(
-                sha2.clone(),
+                tkey(&app, &sha2),
                 MediaEntry {
                     bytes: url2.len(),
                     data_url: url2,
@@ -1775,7 +1893,7 @@ mod tests {
         }
 
         let base = spawn_proxy(app.clone()).await;
-        let client = reqwest::Client::new();
+        let client = test_client();
 
         // Hit img1 -> its last_used must be refreshed to newer than img2.
         let r1 = client
@@ -1796,8 +1914,8 @@ mod tests {
 
         {
             let m = app.media.lock().await;
-            let t1 = m.get(&sha1).unwrap().last_used;
-            let t2 = m.get(&sha2).unwrap().last_used;
+            let t1 = m.get(&tkey(&app, &sha1)).unwrap().last_used;
+            let t2 = m.get(&tkey(&app, &sha2)).unwrap().last_used;
             assert!(
                 t1 > old1,
                 "img1 last_used should have been refreshed on hit"
@@ -1826,14 +1944,17 @@ mod tests {
 
         let m = app.media.lock().await;
         assert!(
-            m.contains_key(&sha1),
+            m.contains_key(&tkey(&app, &sha1)),
             "recently-hit img1 must survive LRU eviction"
         );
         assert!(
-            !m.contains_key(&sha2),
+            !m.contains_key(&tkey(&app, &sha2)),
             "older untouched img2 must be evicted"
         );
-        assert!(m.contains_key(&sha3), "newly uploaded img3 must be cached");
+        assert!(
+            m.contains_key(&tkey(&app, &sha3)),
+            "newly uploaded img3 must be cached"
+        );
     }
 
     #[tokio::test]
@@ -1852,7 +1973,7 @@ mod tests {
         let (upstream_url, _) = spawn_scripted_upstream(vec![sse_no_nl, sse_one_nl]).await;
         let app = make_app(upstream_url, DEFAULT_MEDIA_CAP_BYTES);
         let base = spawn_proxy(app).await;
-        let client = reqwest::Client::new();
+        let client = test_client();
 
         // Turn 1: upstream omits trailing newline completely.
         let r1 = client
@@ -1959,7 +2080,7 @@ mod tests {
             DEFAULT_MEDIA_CAP_BYTES,
         );
         let base = spawn_proxy(app.clone()).await;
-        let client = reqwest::Client::new();
+        let client = test_client();
 
         // Turn 1: receives 200 OK headers while upstream stalls before sending any body chunk.
         let resp = client
@@ -1979,7 +2100,7 @@ mod tests {
             app.sessions
                 .lock()
                 .await
-                .get("sess-stall")
+                .get(&tkey(&app, "sess-stall"))
                 .unwrap()
                 .in_flight,
             "in_flight should be true while upstream is stalled"
@@ -1992,7 +2113,7 @@ mod tests {
 
         let mut cleared = false;
         while dropped_at.elapsed() < Duration::from_millis(500) {
-            if let Some(sess) = app.sessions.lock().await.get("sess-stall") {
+            if let Some(sess) = app.sessions.lock().await.get(&tkey(&app, "sess-stall")) {
                 if !sess.in_flight {
                     cleared = true;
                     break;
@@ -2006,7 +2127,7 @@ mod tests {
         );
         {
             let sessions = app.sessions.lock().await;
-            let sess = sessions.get("sess-stall").unwrap();
+            let sess = sessions.get(&tkey(&app, "sess-stall")).unwrap();
             assert!(
                 sess.messages.is_empty(),
                 "stalled aborted turn must not commit messages"
@@ -2031,5 +2152,281 @@ mod tests {
         let done2 = parse_delta_done(&r2.text().await.unwrap()).expect("delta.done on retry");
         assert_eq!(done2["turn_id"], "t2");
         assert_eq!(done2["prefix_len"], 2);
+    }
+
+    type Seen = Arc<Mutex<Vec<(String, HeaderMap)>>>;
+
+    /// An upstream on any path. It records the path and the headers of each
+    /// request and answers with one short SSE reply.
+    async fn spawn_header_upstream() -> (String, Seen) {
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let app = Router::new().fallback(move |uri: axum::http::Uri, headers: HeaderMap, _body: Bytes| {
+            let seen = seen2.clone();
+            async move {
+                seen.lock().await.push((uri.path().to_string(), headers));
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"))
+                    .unwrap()
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn delta_body(session: &str, turn: &str) -> Value {
+        json!({
+            "canon": 1,
+            "session_id": session,
+            "turn_id": turn,
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+    }
+
+    #[tokio::test]
+    async fn test_http_proxy_key_required_and_healthz_open() {
+        let (up, seen) = spawn_header_upstream().await;
+        let app = make_app(format!("{up}/v1/chat/completions"), DEFAULT_MEDIA_CAP_BYTES);
+        let base = spawn_proxy(app).await;
+        let plain = reqwest::Client::new();
+        for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
+            let r = plain
+                .post(format!("{base}{path}"))
+                .json(&delta_body("s", "t"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "no key on {path}");
+            let body: Value = r.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "unauthorized");
+            let r = plain
+                .post(format!("{base}{path}"))
+                .header(PROXY_KEY_HEADER, "wrong-key")
+                .json(&delta_body("s", "t"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "wrong key on {path}");
+            let r = plain
+                .post(format!("{base}{path}"))
+                .header(PROXY_KEY_HEADER, "")
+                .json(&delta_body("s", "t"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "empty key on {path}");
+        }
+        assert!(
+            seen.lock().await.is_empty(),
+            "a rejected request must not reach upstream"
+        );
+
+        let r = plain.get(format!("{base}/healthz")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = test_client()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({"model": "m", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(seen.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_http_fail_closed_with_no_keys() {
+        let (up, seen) = spawn_header_upstream().await;
+        let app = make_app_with_keys(
+            format!("{up}/v1/chat/completions"),
+            DEFAULT_MEDIA_CAP_BYTES,
+            vec![],
+        );
+        let base = spawn_proxy(app).await;
+        let client = test_client();
+        for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
+            let r = client
+                .post(format!("{base}{path}"))
+                .json(&delta_body("s", "t"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+        let r = client.get(format!("{base}/healthz")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(seen.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_http_upstream_header_base_and_full_url() {
+        let (up, seen) = spawn_header_upstream().await;
+        // The default upstream is dead: only X-Delta-Upstream can work.
+        let app = make_app(
+            "http://127.0.0.1:1/v1/chat/completions".into(),
+            DEFAULT_MEDIA_CAP_BYTES,
+        );
+        let base = spawn_proxy(app).await;
+        let client = test_client();
+
+        let r = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-delta-upstream", format!("{up}/v1"))
+            .json(&json!({"model": "m", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "base URL form");
+
+        let r = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .header("x-delta-upstream", format!("{up}/custom/chat/completions"))
+            .json(&delta_body("s-up", "t1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "full URL form");
+        let _ = r.text().await.unwrap();
+
+        let r = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-delta-upstream", "ftp://example.com/v1")
+            .json(&json!({"model": "m", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "bad_upstream");
+
+        let paths: Vec<String> = seen.lock().await.iter().map(|(p, _)| p.clone()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/v1/chat/completions".to_string(),
+                "/custom/chat/completions".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http_forwards_authorization_and_never_x_delta() {
+        let (up, seen) = spawn_header_upstream().await;
+        let app = make_app(format!("{up}/v1/chat/completions"), DEFAULT_MEDIA_CAP_BYTES);
+        let base = spawn_proxy(app).await;
+        let client = test_client();
+        for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
+            let r = client
+                .post(format!("{base}{path}"))
+                .header("authorization", "Bearer client-secret")
+                .header("x-delta-upstream", format!("{up}/v1"))
+                .header("x-delta-trace", "1")
+                .json(&delta_body("s-hdr", "t1"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{path}");
+            let _ = r.text().await.unwrap();
+        }
+        let seen = seen.lock().await;
+        assert_eq!(seen.len(), 2);
+        for (_, h) in seen.iter() {
+            assert_eq!(h.get("authorization").unwrap(), "Bearer client-secret");
+            for name in h.keys() {
+                assert!(!name.as_str().starts_with("x-delta-"), "forwarded {name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http_tenant_isolation_sessions_and_media() {
+        let (up, _seen) = spawn_header_upstream().await;
+        let app = make_app(format!("{up}/v1/chat/completions"), DEFAULT_MEDIA_CAP_BYTES);
+        let base = spawn_proxy(app.clone()).await;
+        let client = test_client();
+        let url = format!("{base}/v1/delta/chat/completions");
+
+        // Tenant A makes a session and uploads one image.
+        let raw = b"tenant-a-image";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+        let sha = sha256_hex(raw);
+        let r = client
+            .post(&url)
+            .header("authorization", "Bearer A")
+            .json(&json!({
+                "canon": 1,
+                "session_id": "shared-id",
+                "turn_id": "t1",
+                "model": "m",
+                "media": [{"sha256": sha, "media_type": "image/png", "data_b64": b64}],
+                "messages": [{"role": "user", "content": [{"type": "image_ref", "sha256": sha}]}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let done = parse_delta_done(&r.text().await.unwrap()).unwrap();
+
+        // Tenant B cannot extend the session of tenant A.
+        let ext = |auth: &'static str| {
+            client
+                .post(&url)
+                .header("authorization", auth)
+                .json(&json!({
+                    "canon": 1,
+                    "session_id": "shared-id",
+                    "turn_id": "t2",
+                    "model": "m",
+                    "prefix_hash": done["prefix_hash"],
+                    "prefix_len": done["prefix_len"],
+                    "messages": [{"role": "user", "content": "next"}]
+                }))
+                .send()
+        };
+        let r = ext("Bearer B").await.unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "session_unknown");
+
+        // Tenant B cannot use the media of tenant A.
+        let r = client
+            .post(&url)
+            .header("authorization", "Bearer B")
+            .json(&json!({
+                "canon": 1,
+                "session_id": "b-own",
+                "turn_id": "t1",
+                "model": "m",
+                "messages": [{"role": "user", "content": [{"type": "image_ref", "sha256": sha}]}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "media_missing");
+
+        // Tenant A still can.
+        let r = ext("Bearer A").await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let _ = r.text().await.unwrap();
+
+        // The maps hold scoped keys only.
+        let url_a = app.cfg.upstream_url.clone().unwrap();
+        let ta = tenant_id(&url_a, b"Bearer A");
+        assert!(app
+            .sessions
+            .lock()
+            .await
+            .contains_key(&scoped_key(&ta, "shared-id")));
+        assert!(!app.sessions.lock().await.contains_key("shared-id"));
+        assert!(app.media.lock().await.contains_key(&scoped_key(&ta, &sha)));
     }
 }
