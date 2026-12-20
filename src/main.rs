@@ -84,12 +84,17 @@ use crate::auth::match_proxy_key;
 use crate::config::Config;
 #[cfg(test)]
 use crate::config::{
-    DEFAULT_MEDIA_CAP_BYTES, DEFAULT_MEDIA_TTL, DEFAULT_SESSION_TTL, DEFAULT_UPSTREAM_IDLE_TIMEOUT,
-    DEFAULT_UPSTREAM_TOTAL_TIMEOUT,
+    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MEDIA_CAP_BYTES, DEFAULT_MEDIA_TTL, DEFAULT_SESSION_TTL,
+    DEFAULT_UPSTREAM_IDLE_TIMEOUT, DEFAULT_UPSTREAM_TOTAL_TIMEOUT,
 };
 use crate::upstream::{resolve_target, scoped_key, Target};
 
 const PROXY_KEY_HEADER: &str = "x-delta-proxy-key";
+/// The most tool calls in one assistant message. A higher `index` from the
+/// upstream ends the stream (S04).
+const MAX_TOOL_CALLS: usize = 128;
+/// The most bytes of one upstream SSE line (S10).
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 
 struct App {
     cfg: Config,
@@ -462,7 +467,10 @@ impl AssistantAccumulator {
             .get_or_insert_with(|| json!({"role": role, "content": ""}))
     }
 
-    fn apply_delta(&mut self, delta: &Value) {
+    /// Apply one stream delta. Err: the upstream sent a tool call `index` at
+    /// or over `MAX_TOOL_CALLS` (S04). Text appends in place, not with a
+    /// copy of the whole string on each chunk (S10).
+    fn apply_delta(&mut self, delta: &Value) -> Result<(), &'static str> {
         if let Some(role) = delta
             .get("role")
             .and_then(|r| r.as_str())
@@ -473,27 +481,15 @@ impl AssistantAccumulator {
                 a["role"] = json!(role);
             }
         }
-        if let Some(c) = delta
-            .get("content")
-            .and_then(|c| c.as_str())
-            .filter(|c| !c.is_empty())
-        {
-            let a = self.ensure_assistant();
-            let cur = a["content"].as_str().unwrap_or("").to_string();
-            a["content"] = json!(format!("{cur}{c}"));
-        }
-        if let Some(rc) = delta
-            .get("reasoning_content")
-            .and_then(|r| r.as_str())
-            .filter(|r| !r.is_empty())
-        {
-            let a = self.ensure_assistant();
-            let cur = a
-                .get("reasoning_content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            a["reasoning_content"] = json!(format!("{cur}{rc}"));
+        for key in ["content", "reasoning_content"] {
+            if let Some(c) = delta
+                .get(key)
+                .and_then(|c| c.as_str())
+                .filter(|c| !c.is_empty())
+            {
+                let a = self.ensure_assistant();
+                append_str(&mut a[key], c);
+            }
         }
         if let Some(calls) = delta
             .get("tool_calls")
@@ -508,7 +504,11 @@ impl AssistantAccumulator {
                 .or_insert_with(|| json!([]));
             if let Some(arr) = arr.as_array_mut() {
                 for call in calls {
-                    let idx = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                    let idx = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
+                    if idx >= MAX_TOOL_CALLS as u64 {
+                        return Err("tool call index over the cap");
+                    }
+                    let idx = idx as usize;
                     while arr.len() <= idx {
                         arr.push(json!({"id":"","type":"function","function":{"name":"","arguments":""}}));
                     }
@@ -526,31 +526,20 @@ impl AssistantAccumulator {
                     {
                         arr[idx]["type"] = json!(ty);
                     }
-                    if let Some(name) = call
-                        .pointer("/function/name")
-                        .and_then(|n| n.as_str())
-                        .filter(|n| !n.is_empty())
-                    {
-                        let cur = arr[idx]["function"]["name"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_string();
-                        arr[idx]["function"]["name"] = json!(format!("{cur}{name}"));
-                    }
-                    if let Some(args) = call
-                        .pointer("/function/arguments")
-                        .and_then(|n| n.as_str())
-                        .filter(|a| !a.is_empty())
-                    {
-                        let cur = arr[idx]["function"]["arguments"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_string();
-                        arr[idx]["function"]["arguments"] = json!(format!("{cur}{args}"));
+                    for field in ["name", "arguments"] {
+                        if let Some(part) = call
+                            .get("function")
+                            .and_then(|f| f.get(field))
+                            .and_then(|n| n.as_str())
+                            .filter(|n| !n.is_empty())
+                        {
+                            append_str(&mut arr[idx]["function"][field], part);
+                        }
                     }
                 }
             }
         }
+        Ok(())
     }
 
     fn into_message(self) -> Option<Value> {
@@ -558,11 +547,24 @@ impl AssistantAccumulator {
     }
 }
 
-fn apply_sse_line(line: &str, usage: &mut Option<Value>, acc: &mut AssistantAccumulator) {
+/// Append `part` to a JSON string in place. A non-string becomes `part`.
+fn append_str(slot: &mut Value, part: &str) {
+    match slot {
+        Value::String(s) => s.push_str(part),
+        other => *other = Value::String(part.to_string()),
+    }
+}
+
+/// Apply one SSE line. Err: the upstream reply breaks a cap.
+fn apply_sse_line(
+    line: &str,
+    usage: &mut Option<Value>,
+    acc: &mut AssistantAccumulator,
+) -> Result<(), &'static str> {
     if let Some(data) = line.trim().strip_prefix("data:") {
         let data = data.trim();
         if data == "[DONE]" {
-            return;
+            return Ok(());
         }
         if let Ok(v) = serde_json::from_str::<Value>(data) {
             if let Some(u) = v.get("usage") {
@@ -575,10 +577,11 @@ fn apply_sse_line(line: &str, usage: &mut Option<Value>, acc: &mut AssistantAccu
                 .and_then(|c| c.get(0))
                 .and_then(|choice| choice.get("delta"))
             {
-                acc.apply_delta(delta);
+                acc.apply_delta(delta)?;
             }
         }
     }
+    Ok(())
 }
 
 async fn delta(
@@ -819,6 +822,8 @@ async fn delta(
         let mut acc = AssistantAccumulator::default();
         let mut stream_ok = true;
         let mut trailing_newlines: u8 = 2;
+        let mut total_bytes: usize = 0;
+        let max_response_bytes = app2.cfg.max_response_bytes;
         loop {
             let next_item = tokio::select! {
                 biased;
@@ -831,37 +836,8 @@ async fn delta(
             let Some(chunk) = next_item else {
                 break;
             };
-            match chunk {
-                Ok(bytes) => {
-                    if !bytes.is_empty() {
-                        let mut nl = 0u8;
-                        let mut saw_content = false;
-                        for &b in bytes.iter().rev() {
-                            if b == b'\n' {
-                                nl = nl.saturating_add(1).min(2);
-                            } else if b != b'\r' {
-                                saw_content = true;
-                                break;
-                            }
-                        }
-                        trailing_newlines = if saw_content {
-                            nl
-                        } else {
-                            trailing_newlines.saturating_add(nl).min(2)
-                        };
-                    }
-                    buf.extend_from_slice(&bytes);
-                    // Scan complete SSE lines for usage and the assistant message.
-                    while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
-                        let line: Vec<u8> = buf.drain(..=pos).collect();
-                        let line = String::from_utf8_lossy(&line);
-                        apply_sse_line(&line, &mut usage, &mut acc);
-                    }
-                    if tx.send(Ok(bytes)).await.is_err() {
-                        stream_ok = false;
-                        break;
-                    }
-                }
+            let bytes = match chunk {
+                Ok(bytes) => bytes,
                 Err(e) => {
                     stream_ok = false;
                     let code = if e.is_timeout() {
@@ -873,11 +849,36 @@ async fn delta(
                     fail_stream(&tx, trailing_newlines, code).await;
                     break;
                 }
+            };
+            // Check the caps before the bytes go to the client (S04, S10).
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            let mut over: Option<&'static str> =
+                (total_bytes > max_response_bytes).then_some("upstream_too_large");
+            if over.is_none() {
+                let scan_from = buf.len();
+                buf.extend_from_slice(&bytes);
+                over = scan_sse_lines(&mut buf, scan_from, &mut usage, &mut acc).err();
             }
+            if let Some(code) = over {
+                stream_ok = false;
+                eprintln!("delta-proxy: upstream stream {code}: reply breaks a cap");
+                fail_stream(&tx, trailing_newlines, code).await;
+                break;
+            }
+            let next_trailing = trailing_newlines_after(trailing_newlines, &bytes);
+            if tx.send(Ok(bytes)).await.is_err() {
+                stream_ok = false;
+                break;
+            }
+            trailing_newlines = next_trailing;
         }
         if stream_ok && !buf.is_empty() {
             let line = String::from_utf8_lossy(&buf);
-            apply_sse_line(&line, &mut usage, &mut acc);
+            if let Err(code) = apply_sse_line(&line, &mut usage, &mut acc) {
+                stream_ok = false;
+                eprintln!("delta-proxy: upstream stream {code}: reply breaks a cap");
+                fail_stream(&tx, trailing_newlines, "upstream_error").await;
+            }
         }
 
         let done_line = {
@@ -929,6 +930,46 @@ async fn delta(
         .header("x-delta-proxy", "1")
         .body(Body::from_stream(out_stream))
         .unwrap()
+}
+
+/// Apply each complete SSE line in `buf` and keep the rest. Only bytes from
+/// `scan_from` are new, so a long line is not scanned again on each chunk.
+/// Err: a fixed error code, when a line is over `MAX_SSE_LINE_BYTES` or a
+/// delta breaks a cap.
+fn scan_sse_lines(
+    buf: &mut Vec<u8>,
+    scan_from: usize,
+    usage: &mut Option<Value>,
+    acc: &mut AssistantAccumulator,
+) -> Result<(), &'static str> {
+    let mut from = scan_from;
+    while let Some(rel) = buf[from..].iter().position(|b| *b == b'\n') {
+        let pos = from + rel;
+        if pos > MAX_SSE_LINE_BYTES {
+            return Err("upstream_too_large");
+        }
+        let line: Vec<u8> = buf.drain(..=pos).collect();
+        let line = String::from_utf8_lossy(&line);
+        apply_sse_line(&line, usage, acc).map_err(|_| "upstream_error")?;
+        from = 0;
+    }
+    if buf.len() > MAX_SSE_LINE_BYTES {
+        return Err("upstream_too_large");
+    }
+    Ok(())
+}
+
+/// The count of `\n` (0, 1 or 2) at the end of the stream after `bytes`.
+fn trailing_newlines_after(before: u8, bytes: &[u8]) -> u8 {
+    let mut nl = 0u8;
+    for &b in bytes.iter().rev() {
+        if b == b'\n' {
+            nl = nl.saturating_add(1).min(2);
+        } else if b != b'\r' {
+            return nl;
+        }
+    }
+    before.saturating_add(nl).min(2)
 }
 
 /// One SSE `data:` event. `trailing_newlines` is the count of `\n` at the
@@ -1099,6 +1140,7 @@ mod tests {
             media_cap_bytes: DEFAULT_MEDIA_CAP_BYTES,
             upstream_idle_timeout: DEFAULT_UPSTREAM_IDLE_TIMEOUT,
             upstream_total_timeout: DEFAULT_UPSTREAM_TOTAL_TIMEOUT,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
 
@@ -1382,17 +1424,19 @@ mod tests {
         // Keepalive + empty content + usage-only must not produce an assistant message.
         let mut acc = AssistantAccumulator::default();
         let mut usage = None;
-        apply_sse_line(r#"data: {"choices":[{"delta":{}}]}"#, &mut usage, &mut acc);
+        apply_sse_line(r#"data: {"choices":[{"delta":{}}]}"#, &mut usage, &mut acc).unwrap();
         apply_sse_line(
             r#"data: {"choices":[{"delta":{"role":"assistant","content":""}}]}"#,
             &mut usage,
             &mut acc,
-        );
+        )
+        .unwrap();
         apply_sse_line(
             r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":0}}"#,
             &mut usage,
             &mut acc,
-        );
+        )
+        .unwrap();
         assert!(usage.is_some());
         assert!(acc.into_message().is_none());
 
@@ -1402,17 +1446,20 @@ mod tests {
             r#"data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_","arguments":"{\"a\":"}}]}}]}"#,
             &mut usage,
             &mut acc,
-        );
+        )
+        .unwrap();
         apply_sse_line(
             r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"file","arguments":"1}"}}]}}]}"#,
             &mut usage,
             &mut acc,
-        );
+        )
+        .unwrap();
         apply_sse_line(
             r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"","arguments":""}}]}}]}"#,
             &mut usage,
             &mut acc,
-        );
+        )
+        .unwrap();
         let msg = acc.into_message().unwrap();
         assert_eq!(msg["tool_calls"][0]["id"], "call_1");
         assert_eq!(msg["tool_calls"][0]["function"]["name"], "read_file");
@@ -2769,6 +2816,78 @@ mod tests {
         assert!(out.is_err(), "the stream must end with an error");
         assert_eq!(sse_error_codes(text), ["upstream_timeout"], "{text}");
         assert_no_commit(&app, "s-total").await;
+    }
+
+    /// Run one delta turn against a scripted upstream reply `sse` with `cfg`
+    /// changes, and return (app, the reply text or the text before the error).
+    async fn turn_with_reply(
+        sse: String,
+        sid: &str,
+        edit: impl FnOnce(&mut Config),
+    ) -> (Arc<App>, Result<String, String>) {
+        let (up, _) = spawn_scripted_upstream(vec![sse]).await;
+        let mut cfg = test_config(up);
+        edit(&mut cfg);
+        let app = app_from(cfg);
+        let base = spawn_proxy(app.clone()).await;
+        let out = delta_turn_bounded(&base, sid).await;
+        (app, out)
+    }
+
+    fn tool_call_chunk(index: u64) -> String {
+        let chunk = json!({"choices": [{"delta": {"tool_calls": [{
+            "index": index, "id": "c", "type": "function",
+            "function": {"name": "f", "arguments": "{}"}
+        }]}}]});
+        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+    }
+
+    #[tokio::test]
+    async fn test_http_tool_call_index_over_cap_ends_stream_without_commit() {
+        let (app, out) =
+            turn_with_reply(tool_call_chunk(MAX_TOOL_CALLS as u64), "s-idx", |_| {}).await;
+        let text = out.as_ref().unwrap_or_else(|t| t);
+        assert!(out.is_err(), "the stream must end with an error: {text}");
+        assert_eq!(sse_error_codes(text), ["upstream_error"], "{text}");
+        assert!(parse_delta_done(text).is_none());
+        assert_no_commit(&app, "s-idx").await;
+
+        // The last allowed index still works.
+        let (app, out) = turn_with_reply(
+            tool_call_chunk(MAX_TOOL_CALLS as u64 - 1),
+            "s-idx-ok",
+            |_| {},
+        )
+        .await;
+        let done = parse_delta_done(&out.unwrap()).expect("delta.done");
+        assert_eq!(done["prefix_len"], 2);
+        let s = app.sessions.lock().await;
+        let calls = &s.get(&tkey(&app, "s-idx-ok")).unwrap().messages[1]["tool_calls"];
+        assert_eq!(calls.as_array().unwrap().len(), MAX_TOOL_CALLS);
+    }
+
+    #[tokio::test]
+    async fn test_http_sse_line_over_cap_ends_stream_without_commit() {
+        // One line longer than the cap, with no newline until the end.
+        let long = "x".repeat(MAX_SSE_LINE_BYTES + 16);
+        let sse = format!("data: {long}\n\ndata: [DONE]\n\n");
+        let (app, out) = turn_with_reply(sse, "s-line", |_| {}).await;
+        let text = out.as_ref().unwrap_or_else(|t| t);
+        assert!(out.is_err(), "the stream must end with an error");
+        assert_eq!(sse_error_codes(text), ["upstream_too_large"]);
+        assert!(parse_delta_done(text).is_none());
+        assert_no_commit(&app, "s-line").await;
+    }
+
+    #[tokio::test]
+    async fn test_http_response_over_total_cap_ends_stream_without_commit() {
+        let sse = format!("{}data: [DONE]\n\n", CHUNK.repeat(400));
+        let (app, out) = turn_with_reply(sse, "s-big", |c| c.max_response_bytes = 4096).await;
+        let text = out.as_ref().unwrap_or_else(|t| t);
+        assert!(out.is_err(), "the stream must end with an error");
+        assert_eq!(sse_error_codes(text), ["upstream_too_large"]);
+        assert!(parse_delta_done(text).is_none());
+        assert_no_commit(&app, "s-big").await;
     }
 
     #[tokio::test]
