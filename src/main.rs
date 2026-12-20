@@ -358,8 +358,8 @@ fn json_response(status: StatusCode, body: Value) -> Response {
 
 fn conflict(code: &str, session: Option<&Session>) -> Response {
     let mut body = json!({"error": {"code": code, "type": "delta_conflict"}});
+    // Never return prefix_hash: it is the only check on continue (S13).
     if let Some(s) = session {
-        body["prefix_hash"] = json!(s.prefix_hash);
         body["prefix_len"] = json!(s.messages.len());
     }
     (StatusCode::CONFLICT, axum::Json(body)).into_response()
@@ -1801,6 +1801,8 @@ mod tests {
         let v: Value = r.json().await.unwrap();
         assert_eq!(v["error"]["code"], "prefix_mismatch");
         assert_eq!(v["prefix_len"], 2);
+        // The hash is the only check on continue: a 409 must not give it (S13).
+        assert!(v.get("prefix_hash").is_none(), "409 leaks prefix_hash: {v}");
 
         // 422 media_missing (unknown sha256)
         let r = client
