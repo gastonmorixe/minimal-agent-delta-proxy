@@ -565,6 +565,15 @@ async fn delta(
             json!({"error": {"code": "bad_envelope", "message": "session_id required"}}),
         );
     }
+    // The delta route parses an SSE reply to commit the turn. A JSON reply
+    // would corrupt the body and commit no assistant message.
+    if req.stream == Some(false) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "bad_envelope",
+            "stream must be true",
+        );
+    }
 
     let target = match resolve(&app, &headers) {
         Ok(t) => t,
@@ -725,7 +734,7 @@ async fn delta(
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(req.model.clone().unwrap_or_default()));
     body.insert("messages".into(), json!(full));
-    body.insert("stream".into(), json!(req.stream.unwrap_or(true)));
+    body.insert("stream".into(), json!(true));
     body.insert("stream_options".into(), json!({"include_usage": true}));
     for (k, v) in &req.rest {
         body.insert(k.clone(), v.clone());
@@ -2436,5 +2445,36 @@ mod tests {
             .contains_key(&scoped_key(&ta, "shared-id")));
         assert!(!app.sessions.lock().await.contains_key("shared-id"));
         assert!(app.media.lock().await.contains_key(&scoped_key(&ta, &sha)));
+    }
+
+    #[tokio::test]
+    async fn test_http_delta_rejects_stream_false() {
+        let (up, seen) = spawn_header_upstream().await;
+        let app = make_app(format!("{up}/v1/chat/completions"), DEFAULT_MEDIA_CAP_BYTES);
+        let base = spawn_proxy(app.clone()).await;
+        let client = test_client();
+        let mut body = delta_body("s-nostream", "t1");
+        body["stream"] = json!(false);
+        let r = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "bad_envelope");
+        assert_eq!(v["error"]["message"], "stream must be true");
+        assert!(seen.lock().await.is_empty(), "nothing goes upstream");
+        assert!(app.sessions.lock().await.is_empty(), "no session made");
+
+        // The passthrough route keeps stream:false.
+        let r = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({"model": "m", "messages": [], "stream": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
     }
 }
