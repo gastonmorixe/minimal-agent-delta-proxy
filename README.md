@@ -65,6 +65,14 @@ DELTA_PROXY_KEY="$(openssl rand -hex 32)" UPSTREAM_URL=https://api.openai.com/v1
 
 Use launchd to run the proxy, not `nohup`. Then launchd starts it again when it exits or crashes. The template is [`deploy/com.gaston.delta-proxy.plist`](deploy/com.gaston.delta-proxy.plist).
 
+To deploy to a macOS host over SSH, use [`deploy/deploy.sh`](deploy/deploy.sh). It fetches and checks out the ref on the host, builds, renders the plist, reloads the agent in `user/<uid>`, waits for `/healthz`, and prints the sha, version and priority. Run it again with the same ref for the same result.
+
+```bash
+deploy/deploy.sh <ssh-host> main   # or a tag or a sha
+```
+
+The host checkout is `~/Projects/delta-proxy` (set `DELTA_PROXY_DEPLOY_DIR`, relative to the remote home, to change it). The script clones the repo there when the dir is absent, makes the `logs/` dir, and stops when the checkout has tracked changes. The steps below do the same by hand.
+
 The template has two placeholders: `DELTA_PROXY_DIR` (the checkout with the built binary) and `__HOME__` (the home dir of the user, for the log path under `logs/`). Render both with `sed`. The log path assumes the default `DELTA_PROXY_HOME`. Start the proxy one time by hand first, so that it makes the `logs/` dir.
 
 ```bash
