@@ -100,12 +100,16 @@ struct MediaEntry {
     data_url: String,
     bytes: usize,
     last_used: Instant,
+    /// The TTL of this entry, from the request that wrote it.
+    ttl: Duration,
 }
 
 struct Session {
     messages: Vec<Value>,
     prefix_hash: String,
     last_used: Instant,
+    /// The TTL of this session, from the last request that used it.
+    ttl: Duration,
     in_flight: bool,
 }
 
@@ -260,14 +264,20 @@ fn now_expired(t: Instant, ttl: Duration) -> bool {
     t.elapsed() > ttl
 }
 
-/// Read a TTL header in seconds, clamped to 1 s .. 30 days. Absent or bad: default.
-fn ttl_header(headers: &HeaderMap, name: &str, default: Duration) -> Duration {
+/// The lowest TTL a client header can ask for.
+const MIN_CLIENT_TTL_SECS: u64 = 60;
+
+/// Read a TTL header in seconds, clamped to 60 s .. `max` (the server
+/// config value). Absent or bad: `max`. The value applies only to the
+/// entries that this request writes or uses (L1, S08).
+fn ttl_header(headers: &HeaderMap, name: &str, max: Duration) -> Duration {
+    let max_secs = max.as_secs();
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(|s| Duration::from_secs(s.clamp(1, 30 * 24 * 3600)))
-        .unwrap_or(default)
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| Duration::from_secs(s.clamp(MIN_CLIENT_TTL_SECS.min(max_secs), max_secs)))
+        .unwrap_or(max)
 }
 
 fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
@@ -643,15 +653,19 @@ async fn delta(
                     bytes: data_url.len(),
                     data_url,
                     last_used: now,
+                    ttl: media_ttl,
                 },
             );
         }
         // Evict expired first so expired entries are not resurrected on hit.
-        media.retain(|_, e| !now_expired(e.last_used, media_ttl));
-        // Refresh last_used on referenced hits before LRU cap eviction.
+        // Each entry expires by its own TTL, never by this request's header.
+        media.retain(|_, e| !now_expired(e.last_used, e.ttl));
+        // Refresh last_used (and the TTL, same tenant only) on referenced
+        // hits before LRU cap eviction.
         for hash in &referenced_hashes {
             if let Some(entry) = media.get_mut(&scoped_key(&target.tenant, hash)) {
                 entry.last_used = now;
+                entry.ttl = media_ttl;
             }
         }
         // Evict LRU until under cap.
@@ -680,7 +694,8 @@ async fn delta(
     let full: Vec<Value>;
     let mut guard = {
         let mut session_guard = app.sessions.lock().await;
-        session_guard.retain(|_, s| !now_expired(s.last_used, session_ttl) || s.in_flight);
+        // Each session expires by its own TTL, never by this request's header.
+        session_guard.retain(|_, s| !now_expired(s.last_used, s.ttl) || s.in_flight);
 
         match session_guard.get_mut(&sid) {
             Some(s) if !req.prefix_hash.is_empty() || req.prefix_len > 0 => {
@@ -703,6 +718,7 @@ async fn delta(
                 };
                 base.extend(tail);
                 full = base;
+                s.ttl = session_ttl;
                 s.in_flight = true;
             }
             Some(s) => {
@@ -720,6 +736,7 @@ async fn delta(
                     }
                 };
                 full = tail;
+                s.ttl = session_ttl;
                 s.in_flight = true;
             }
             None => {
@@ -741,6 +758,7 @@ async fn delta(
                         messages: Vec::new(),
                         prefix_hash: String::new(),
                         last_used: Instant::now(),
+                        ttl: session_ttl,
                         in_flight: true,
                     },
                 );
@@ -1171,6 +1189,7 @@ mod tests {
                 bytes: data_url.len(),
                 data_url: data_url.clone(),
                 last_used: Instant::now(),
+                ttl: DEFAULT_MEDIA_TTL,
             },
         );
 
@@ -1264,6 +1283,7 @@ mod tests {
                 messages: vec![],
                 prefix_hash: String::new(),
                 last_used: Instant::now(),
+                ttl: DEFAULT_SESSION_TTL,
                 in_flight: true,
             },
         );
@@ -1916,6 +1936,7 @@ mod tests {
                     bytes: url1.len(),
                     data_url: url1,
                     last_used: old1,
+                    ttl: DEFAULT_MEDIA_TTL,
                 },
             );
             m.insert(
@@ -1924,6 +1945,7 @@ mod tests {
                     bytes: url2.len(),
                     data_url: url2,
                     last_used: old2,
+                    ttl: DEFAULT_MEDIA_TTL,
                 },
             );
         }
@@ -2499,6 +2521,77 @@ mod tests {
         }
         let s = app.sessions.lock().await;
         assert!(!s.get(&tkey(&app, "s-dead")).unwrap().in_flight);
+    }
+
+    #[test]
+    fn test_ttl_header_clamped_to_min_and_server_max() {
+        let max = Duration::from_secs(3600);
+        let h = |v: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("x-ttl", HeaderValue::from_str(v).unwrap());
+            ttl_header(&h, "x-ttl", max)
+        };
+        assert_eq!(h("1"), Duration::from_secs(60));
+        assert_eq!(h("600"), Duration::from_secs(600));
+        assert_eq!(h("999999999"), max);
+        assert_eq!(h("bad"), max);
+        assert_eq!(ttl_header(&HeaderMap::new(), "x-ttl", max), max);
+    }
+
+    #[tokio::test]
+    async fn test_http_ttl_header_does_not_evict_other_tenants() {
+        let (up, _) = spawn_header_upstream().await;
+        let app = make_app(format!("{up}/v1/chat/completions"), DEFAULT_MEDIA_CAP_BYTES);
+        let base = spawn_proxy(app.clone()).await;
+        let client = test_client();
+        // Client B makes a session and a media entry with the default TTL.
+        let sha = sha256_hex(b"img-b");
+        let mut body_b = delta_body("sess-b", "t1");
+        body_b["media"] = json!([{
+            "sha256": sha,
+            "media_type": "image/png",
+            "data_b64": base64::engine::general_purpose::STANDARD.encode(b"img-b"),
+        }]);
+        let r = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .header("authorization", "Bearer B")
+            .json(&body_b)
+            .send()
+            .await
+            .unwrap();
+        let _ = r.text().await.unwrap();
+        // B is idle for 120 s.
+        let back = Instant::now()
+            .checked_sub(Duration::from_secs(120))
+            .unwrap();
+        for s in app.sessions.lock().await.values_mut() {
+            s.last_used = back;
+        }
+        for e in app.media.lock().await.values_mut() {
+            e.last_used = back;
+        }
+        // Client A asks for a 1 s TTL. That is the TTL of A's entries only.
+        let r = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .header("authorization", "Bearer A")
+            .header("x-delta-session-ttl", "1")
+            .header("x-delta-media-ttl", "1")
+            .json(&delta_body("sess-a", "t1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let _ = r.text().await.unwrap();
+        let url = app.cfg.upstream_url.clone().unwrap();
+        let tb = tenant_id(&url, b"Bearer B");
+        let has_b = app
+            .sessions
+            .lock()
+            .await
+            .contains_key(&scoped_key(&tb, "sess-b"));
+        assert!(has_b, "A's ttl header evicted B's session");
+        let has_media = app.media.lock().await.contains_key(&scoped_key(&tb, &sha));
+        assert!(has_media, "A's ttl header evicted B's media");
     }
 
     #[tokio::test]
