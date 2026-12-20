@@ -87,7 +87,10 @@ use crate::config::{
     DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MEDIA_CAP_BYTES, DEFAULT_MEDIA_TTL, DEFAULT_SESSION_TTL,
     DEFAULT_UPSTREAM_IDLE_TIMEOUT, DEFAULT_UPSTREAM_TOTAL_TIMEOUT,
 };
-use crate::upstream::{resolve_target, scoped_key, Target};
+use crate::upstream::{
+    check_upstream_host, is_blocked_error, resolve_target, scoped_key, system_lookup,
+    GuardedResolver, Lookup, Target, BLOCKED_UPSTREAM,
+};
 
 const PROXY_KEY_HEADER: &str = "x-delta-proxy-key";
 /// The most tool calls in one assistant message. A higher `index` from the
@@ -296,6 +299,10 @@ fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
 /// reqwest text or the URL: both can hold an internal address or a key in
 /// the query. The log line has the error with no URL, and no header.
 fn upstream_send_error(e: reqwest::Error) -> Response {
+    if is_blocked_error(&e) {
+        eprintln!("delta-proxy: upstream bad_upstream: a resolved address is blocked");
+        return error_response(StatusCode::BAD_REQUEST, "bad_upstream", BLOCKED_UPSTREAM);
+    }
     let (status, code, message) = if e.is_timeout() {
         (
             StatusCode::GATEWAY_TIMEOUT,
@@ -339,12 +346,16 @@ async fn require_proxy_key(
 
 /// Resolve the upstream for a request, or a 400 `bad_upstream` response.
 fn resolve(app: &App, headers: &HeaderMap) -> Result<Target, Response> {
-    resolve_target(
+    let target = resolve_target(
         app.cfg.upstream_url.as_deref(),
         app.cfg.upstream_key.as_deref(),
         headers,
     )
-    .map_err(|e| error_response(StatusCode::BAD_REQUEST, "bad_upstream", &e))
+    .map_err(|e| error_response(StatusCode::BAD_REQUEST, "bad_upstream", &e))?;
+    // An IP literal host skips the DNS resolver, so check it here (S03).
+    check_upstream_host(&target.url, app.cfg.upstream_allow_private)
+        .map_err(|e| error_response(StatusCode::BAD_REQUEST, "bad_upstream", &e))?;
+    Ok(target)
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -1035,8 +1046,15 @@ fn build_router(app: Arc<App>) -> Router {
 
 /// The upstream HTTP client. `read_timeout` ends a stall (no bytes for the
 /// idle time, headers or body). `timeout` caps one request end to end.
-fn build_http_client(cfg: &Config) -> reqwest::Client {
+///
+/// Every host name goes through `GuardedResolver` with `lookup`, which
+/// refuses a blocked address. `no_proxy`: an `HTTP_PROXY` env var must not
+/// move the DNS lookup out of the guard.
+fn build_http_client(cfg: &Config, lookup: Lookup) -> reqwest::Client {
+    let resolver = GuardedResolver::new(lookup, cfg.upstream_allow_private);
     reqwest::Client::builder()
+        .dns_resolver(Arc::new(resolver))
+        .no_proxy()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(cfg.upstream_idle_timeout)
         .timeout(cfg.upstream_total_timeout)
@@ -1081,7 +1099,7 @@ async fn main() {
         }
     };
 
-    let http = build_http_client(&cfg);
+    let http = build_http_client(&cfg, system_lookup());
 
     let app = Arc::new(App {
         cfg,
@@ -1141,12 +1159,27 @@ mod tests {
             upstream_idle_timeout: DEFAULT_UPSTREAM_IDLE_TIMEOUT,
             upstream_total_timeout: DEFAULT_UPSTREAM_TOTAL_TIMEOUT,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            // The test upstreams listen on 127.0.0.1.
+            upstream_allow_private: true,
         }
     }
 
-    /// An app with the production HTTP client for `cfg`.
+    /// A lookup with no real DNS: each `*.example` name gives 127.0.0.1.
+    fn fake_lookup() -> Lookup {
+        Arc::new(|host: String| {
+            Box::pin(async move {
+                if host.ends_with(".example") {
+                    Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))])
+                } else {
+                    Err(std::io::Error::other("no such host"))
+                }
+            })
+        })
+    }
+
+    /// An app with the production HTTP client for `cfg` and `fake_lookup`.
     fn app_from(cfg: Config) -> Arc<App> {
-        let http = build_http_client(&cfg);
+        let http = build_http_client(&cfg, fake_lookup());
         Arc::new(App {
             cfg,
             http,
@@ -2888,6 +2921,65 @@ mod tests {
         assert_eq!(sse_error_codes(text), ["upstream_too_large"]);
         assert!(parse_delta_done(text).is_none());
         assert_no_commit(&app, "s-big").await;
+    }
+
+    #[tokio::test]
+    async fn test_http_ssrf_guard_blocks_private_upstreams() {
+        let (up, seen) = spawn_header_upstream().await;
+        let port = up.rsplit(':').next().unwrap().to_string();
+        // A name that the fake DNS resolves to 127.0.0.1, and IP literals.
+        let named = format!("http://internal.example:{port}/v1");
+        let mut cfg = test_config(format!("{up}/v1/chat/completions"));
+        cfg.upstream_allow_private = false;
+        let app = app_from(cfg);
+        let base = spawn_proxy(app.clone()).await;
+        let client = test_client();
+        let targets = [
+            named.clone(),
+            format!("{up}/v1"),
+            format!("http://[::ffff:127.0.0.1]:{port}/v1"),
+            "http://169.254.169.254/latest".to_string(),
+            "http://10.0.0.1/v1".to_string(),
+        ];
+        for target in &targets {
+            for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
+                let r = client
+                    .post(format!("{base}{path}"))
+                    .header("x-delta-upstream", target)
+                    .json(&delta_body("s-ssrf", "t1"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{target} {path}");
+                let text = r.text().await.unwrap();
+                let v: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(v["error"]["code"], "bad_upstream", "{target}: {text}");
+                for leak in ["127.0.0.1", "169.254", "10.0.0.1", "internal.example"] {
+                    assert!(!text.contains(leak), "{target} leaks {leak:?}: {text}");
+                }
+            }
+        }
+        assert!(
+            seen.lock().await.is_empty(),
+            "no request reached the upstream"
+        );
+        if let Some(s) = app.sessions.lock().await.get(&tkey(&app, "s-ssrf")) {
+            assert!(!s.in_flight, "in_flight must be cleared");
+        }
+
+        // Opt-in: the same name works when private upstreams are allowed.
+        let mut cfg = test_config(format!("{up}/v1/chat/completions"));
+        cfg.upstream_allow_private = true;
+        let base = spawn_proxy(app_from(cfg)).await;
+        let r = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .header("x-delta-upstream", &named)
+            .json(&delta_body("s-ok", "t1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(parse_delta_done(&r.text().await.unwrap()).is_some());
     }
 
     #[tokio::test]

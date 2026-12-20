@@ -1,9 +1,154 @@
 //! Per-request upstream resolution, upstream headers and tenant id.
 
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+
 use axum::http::{HeaderMap, HeaderValue};
+use futures_util::future::BoxFuture;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use sha2::{Digest, Sha256};
 
 pub const UPSTREAM_HEADER: &str = "x-delta-upstream";
+
+/// The generic text of a blocked upstream. It names no address.
+pub const BLOCKED_UPSTREAM: &str = "upstream address is not allowed";
+
+/// True when an upstream must not use `ip`: loopback, private (RFC 1918),
+/// link-local (with 169.254.169.254), CGNAT 100.64/10, unspecified,
+/// multicast, broadcast, reserved 240/4, unique-local fc00::/7, site-local
+/// fec0::/10, and the IPv4 forms inside IPv6 (mapped, compatible, NAT64).
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_v4(v4),
+        IpAddr::V6(v6) => is_blocked_v6(v6),
+    }
+}
+
+fn is_blocked_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 0 // 0.0.0.0/8, with the unspecified address
+        || ip.is_loopback() // 127/8
+        || ip.is_private() // 10/8, 172.16/12, 192.168/16
+        || ip.is_link_local() // 169.254/16
+        || (a == 100 && (b & 0xc0) == 64) // CGNAT 100.64/10
+        || ip.is_multicast() // 224/4
+        || a >= 240 // reserved 240/4 and broadcast
+}
+
+fn is_blocked_v6(ip: Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    if let Some(v4) = embedded_v4(&ip) {
+        return is_blocked_v4(v4);
+    }
+    ip.is_unspecified()
+        || ip.is_loopback()
+        || (seg[0] & 0xfe00) == 0xfc00 // unique-local fc00::/7
+        || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+        || (seg[0] & 0xffc0) == 0xfec0 // site-local fec0::/10
+        || (seg[0] & 0xff00) == 0xff00 // multicast ff00::/8
+}
+
+/// The IPv4 address inside an IPv4-mapped (`::ffff:a.b.c.d`),
+/// IPv4-compatible (`::a.b.c.d`) or NAT64 (`64:ff9b::a.b.c.d`) address.
+fn embedded_v4(ip: &Ipv6Addr) -> Option<Ipv4Addr> {
+    let seg = ip.segments();
+    let tail = Ipv4Addr::new(
+        (seg[6] >> 8) as u8,
+        seg[6] as u8,
+        (seg[7] >> 8) as u8,
+        seg[7] as u8,
+    );
+    let mapped = seg[..5] == [0; 5] && seg[5] == 0xffff;
+    let compatible = seg[..6] == [0; 6] && !ip.is_unspecified() && !ip.is_loopback();
+    let nat64 = seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+    (mapped || compatible || nat64).then_some(tail)
+}
+
+/// Check the host of a normalized upstream URL when it is an IP literal.
+/// The DNS resolver is not called for an IP literal, so this is the only
+/// check for it. Err: `BLOCKED_UPSTREAM`.
+pub fn check_upstream_host(url: &str, allow_private: bool) -> Result<(), String> {
+    if allow_private {
+        return Ok(());
+    }
+    let u = reqwest::Url::parse(url).map_err(|_| BLOCKED_UPSTREAM.to_string())?;
+    let host = u.host_str().unwrap_or("");
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<IpAddr>() {
+        Ok(ip) if is_blocked_ip(ip) => Err(BLOCKED_UPSTREAM.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// The error of a resolve that `GuardedResolver` refused.
+#[derive(Debug)]
+pub struct BlockedUpstream;
+
+impl std::fmt::Display for BlockedUpstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(BLOCKED_UPSTREAM)
+    }
+}
+
+impl std::error::Error for BlockedUpstream {}
+
+/// True when `e`, or an error in its source chain, is `BlockedUpstream`.
+pub fn is_blocked_error(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if err.is::<BlockedUpstream>() {
+            return true;
+        }
+        cur = err.source();
+    }
+    false
+}
+
+/// A host lookup: name to socket addresses (port 0 means the scheme port).
+pub type Lookup =
+    Arc<dyn Fn(String) -> BoxFuture<'static, io::Result<Vec<SocketAddr>>> + Send + Sync>;
+
+/// The system lookup (getaddrinfo through tokio).
+pub fn system_lookup() -> Lookup {
+    Arc::new(|host: String| {
+        Box::pin(async move { Ok(tokio::net::lookup_host((host.as_str(), 0)).await?.collect()) })
+    })
+}
+
+/// A reqwest DNS resolver that refuses a name with a blocked address (S06).
+/// reqwest connects only to the addresses that this resolver returns, so
+/// the checked address is the address used: no DNS rebinding window.
+pub struct GuardedResolver {
+    lookup: Lookup,
+    allow_private: bool,
+}
+
+impl GuardedResolver {
+    pub fn new(lookup: Lookup, allow_private: bool) -> Self {
+        Self {
+            lookup,
+            allow_private,
+        }
+    }
+}
+
+impl Resolve for GuardedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let lookup = self.lookup.clone();
+        let allow_private = self.allow_private;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = lookup(host).await?;
+            // Refuse the name when any address is blocked. Dropping only
+            // the bad ones would still let a mixed answer reach inside.
+            if !allow_private && addrs.iter().any(|a| is_blocked_ip(a.ip())) {
+                return Err(Box::new(BlockedUpstream) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
 
 /// Normalize an upstream URL. Only http and https. The path ends in
 /// `/chat/completions`, appended when absent.
@@ -92,6 +237,93 @@ pub fn resolve_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn test_is_blocked_ip_classes() {
+        let blocked = [
+            "127.0.0.1",
+            "127.255.0.9",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.10",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.127.255.255",
+            "0.0.0.0",
+            "0.1.2.3",
+            "224.0.0.1",
+            "239.255.255.250",
+            "255.255.255.255",
+            "240.0.0.1",
+            "::",
+            "::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.1.2.3",
+            "::ffff:169.254.169.254",
+            "::127.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+        ];
+        for b in blocked {
+            assert!(is_blocked_ip(ip(b)), "{b} must be blocked");
+        }
+        let allowed = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "172.15.255.255",
+            "172.32.0.1",
+            "100.63.255.255",
+            "100.128.0.1",
+            "169.253.0.1",
+            "2606:4700::1111",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",
+        ];
+        for a in allowed {
+            assert!(!is_blocked_ip(ip(a)), "{a} must be allowed");
+        }
+    }
+
+    #[test]
+    fn test_check_upstream_host_ip_literals() {
+        let bad = [
+            "http://127.0.0.1:8000/v1/chat/completions",
+            "http://169.254.169.254/latest/chat/completions",
+            "http://[::1]:8000/chat/completions",
+            "http://[::ffff:127.0.0.1]/chat/completions",
+            "http://[fd00::1]/chat/completions",
+            "http://0.0.0.0/chat/completions",
+        ];
+        for u in bad {
+            let url = normalize_upstream(u).unwrap();
+            assert!(check_upstream_host(&url, false).is_err(), "{u}");
+            assert!(check_upstream_host(&url, true).is_ok(), "opt-in: {u}");
+        }
+        // A decimal IPv4 host normalizes to the dotted form, then is checked.
+        let url = normalize_upstream("http://2130706433/v1").unwrap();
+        assert!(check_upstream_host(&url, false).is_err(), "{url}");
+        for u in [
+            "https://api.example.com/v1",
+            "https://8.8.8.8/v1",
+            "http://[2606:4700::1111]/v1",
+        ] {
+            let url = normalize_upstream(u).unwrap();
+            assert!(check_upstream_host(&url, false).is_ok(), "{u}");
+        }
+        // The error text is generic: no address.
+        let e = check_upstream_host("http://10.0.0.1/chat/completions", false).unwrap_err();
+        assert!(!e.contains("10.0.0.1"), "{e}");
+    }
 
     #[test]
     fn test_normalize_upstream() {

@@ -22,6 +22,7 @@ pub const CONFIG_TEMPLATE: &str = r#"// delta-proxy config (JSONC: comments and 
   // "upstream_idle_timeout_secs": 120,                    // env UPSTREAM_IDLE_TIMEOUT_SECS (wait for the next upstream bytes)
   // "upstream_total_timeout_secs": 900,                   // env UPSTREAM_TOTAL_TIMEOUT_SECS (one upstream request, end to end)
   // "max_response_mb": 64,                                // env MAX_RESPONSE_MB (one upstream reply on the delta route)
+  // "upstream_allow_private": false,                      // env UPSTREAM_ALLOW_PRIVATE (true: allow loopback, private and link-local upstreams)
 }
 "#;
 

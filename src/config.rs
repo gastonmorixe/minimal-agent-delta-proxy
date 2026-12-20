@@ -40,6 +40,9 @@ pub struct Config {
     pub upstream_total_timeout: Duration,
     /// The most bytes of one upstream reply on the delta route.
     pub max_response_bytes: usize,
+    /// Allow an upstream on a loopback, private or link-local address.
+    /// Default false: the proxy refuses them (SSRF guard).
+    pub upstream_allow_private: bool,
 }
 
 const KNOWN_CONFIG_FIELDS: &[&str] = &[
@@ -53,6 +56,7 @@ const KNOWN_CONFIG_FIELDS: &[&str] = &[
     "upstream_idle_timeout_secs",
     "upstream_total_timeout_secs",
     "max_response_mb",
+    "upstream_allow_private",
 ];
 
 #[derive(Deserialize, Default)]
@@ -67,6 +71,7 @@ struct FileConfig {
     upstream_idle_timeout_secs: Option<u64>,
     upstream_total_timeout_secs: Option<u64>,
     max_response_mb: Option<usize>,
+    upstream_allow_private: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +154,15 @@ fn env_parse<T: std::str::FromStr>(env: &dyn Fn(&str) -> Option<String>, name: &
     env(name).and_then(|v| v.trim().parse().ok())
 }
 
+/// A boolean env var: `true`/`1`/`yes` or `false`/`0`/`no`. Else None.
+fn env_bool(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<bool> {
+    match env(name)?.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Some(true),
+        "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// Build the config for a home dir. Returns the config, the port and notes
 /// for the startup log. Err: refuse to start.
 pub fn load_config(
@@ -198,6 +212,14 @@ pub fn load_config(
         .filter(|m| *m > 0)
         .map(|m| m * 1024 * 1024)
         .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
+    let upstream_allow_private = env_bool(env, "UPSTREAM_ALLOW_PRIVATE")
+        .or(file.upstream_allow_private)
+        .unwrap_or(false);
+    if upstream_allow_private {
+        notes.push(
+            "WARNING: upstream_allow_private is on: upstreams on loopback, private and link-local addresses are allowed".into(),
+        );
+    }
     let proxy_keys = load_proxy_keys(&home::keys_path(home), env)?;
     if proxy_keys.is_empty() {
         notes.push(
@@ -221,6 +243,7 @@ pub fn load_config(
             upstream_idle_timeout,
             upstream_total_timeout,
             max_response_bytes,
+            upstream_allow_private,
         },
         port,
         notes,
@@ -354,6 +377,32 @@ mod tests {
         assert_eq!(cfg.upstream_idle_timeout, Duration::from_secs(120));
         assert_eq!(cfg.upstream_total_timeout, Duration::from_secs(15 * 60));
         assert_eq!(cfg.max_response_bytes, 64 * 1024 * 1024);
+        assert!(!cfg.upstream_allow_private);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_config_upstream_allow_private() {
+        let home = test_home("allowprivate");
+        init_home(&home).unwrap();
+        std::fs::write(
+            home::config_path(&home),
+            r#"{"upstream_allow_private": true}"#,
+        )
+        .unwrap();
+        let (cfg, _, notes) = load_config(&home, &no_env).unwrap();
+        assert!(cfg.upstream_allow_private);
+        assert!(!notes.iter().any(|n| n.contains("unknown")), "{notes:?}");
+        assert!(
+            notes.iter().any(|n| n.contains("upstream_allow_private")),
+            "{notes:?}"
+        );
+        // Env wins over the file.
+        for (v, want) in [("false", false), ("0", false), ("true", true), ("1", true)] {
+            let env = move |k: &str| (k == "UPSTREAM_ALLOW_PRIVATE").then(|| v.to_string());
+            let (cfg, _, _) = load_config(&home, &env).unwrap();
+            assert_eq!(cfg.upstream_allow_private, want, "{v}");
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 
