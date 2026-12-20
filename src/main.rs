@@ -34,7 +34,7 @@
 //! - `config.jsonc` (0600): `port`, `default_upstream_url`, `upstream_key`,
 //!   `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `media_cap_mb`,
 //!   `upstream_idle_timeout_secs`, `upstream_total_timeout_secs`,
-//!   `max_response_mb`, `upstream_allow_private`.
+//!   `max_response_mb`, `upstream_allow_private_hosts`.
 //!   Precedence: env var, then config.jsonc, then default. Unknown field: warning.
 //! - `keys/proxy-keys.jsonc` (0600):
 //!   `{"keys": [{"name": "laptop", "key": "<hex>", "enabled": true}]}`.
@@ -55,12 +55,12 @@
 //!   `Authorization` and no `X-Delta-Upstream`.
 //! - `PORT` (8787), `MAX_BODY_MB` (16), `SESSION_TTL_SECS` (86400),
 //!   `MEDIA_TTL_SECS` (86400), `MEDIA_CAP_MB` (256),
-//!   `UPSTREAM_IDLE_TIMEOUT_SECS` (120), `UPSTREAM_TOTAL_TIMEOUT_SECS` (900),
-//!   `MAX_RESPONSE_MB` (64), `UPSTREAM_ALLOW_PRIVATE` (false).
+//!   `UPSTREAM_IDLE_TIMEOUT_SECS` (300), `UPSTREAM_TOTAL_TIMEOUT_SECS` (900),
+//!   `MAX_RESPONSE_MB` (64), `UPSTREAM_ALLOW_PRIVATE_HOSTS` (empty).
 //!
 //! Upstream guard: a host on a loopback, private, link-local or other
 //! internal address gets 400 `bad_upstream` (see `upstream::is_blocked_ip`),
-//! unless `upstream_allow_private` is on. Upstream failures map to fixed
+//! unless the host is in `upstream_allow_private_hosts`. Upstream failures map to fixed
 //! codes, and a delta stream that fails sends one SSE error event and
 //! commits nothing.
 
@@ -98,8 +98,8 @@ use crate::config::{
     DEFAULT_UPSTREAM_IDLE_TIMEOUT, DEFAULT_UPSTREAM_TOTAL_TIMEOUT,
 };
 use crate::upstream::{
-    check_upstream_host, is_blocked_error, resolve_target, scoped_key, system_lookup,
-    GuardedResolver, Lookup, Target, BLOCKED_UPSTREAM,
+    check_upstream_host, is_blocked_error, is_private_allowed, resolve_target, scoped_key,
+    system_lookup, GuardedResolver, Lookup, Target, BLOCKED_UPSTREAM,
 };
 
 const PROXY_KEY_HEADER: &str = "x-delta-proxy-key";
@@ -111,9 +111,35 @@ const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 
 struct App {
     cfg: Config,
+    /// The upstream client with the address guard.
     http: reqwest::Client,
+    /// The upstream client with no address guard. Only for a host in
+    /// `upstream_allow_private_hosts` (see `App::client_for`).
+    http_private: reqwest::Client,
     sessions: Mutex<HashMap<String, Session>>,
     media: Mutex<HashMap<String, MediaEntry>>,
+}
+
+impl App {
+    fn new(cfg: Config, lookup: Lookup) -> Self {
+        Self {
+            http: build_http_client(&cfg, lookup.clone(), true),
+            http_private: build_http_client(&cfg, lookup, false),
+            cfg,
+            sessions: Mutex::new(HashMap::new()),
+            media: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The HTTP client for `target`: the guarded one unless the host is in
+    /// `upstream_allow_private_hosts`.
+    fn client_for(&self, target: &Target) -> &reqwest::Client {
+        if target.private_allowed {
+            &self.http_private
+        } else {
+            &self.http
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -487,14 +513,16 @@ async fn require_proxy_key(
 
 /// Resolve the upstream for a request, or a 400 `bad_upstream` response.
 fn resolve(app: &App, headers: &HeaderMap) -> Result<Target, Response> {
-    let target = resolve_target(
+    let mut target = resolve_target(
         app.cfg.upstream_url.as_deref(),
         app.cfg.upstream_key.as_deref(),
         headers,
     )
     .map_err(|e| error_response(StatusCode::BAD_REQUEST, "bad_upstream", &e))?;
+    let allowed = &app.cfg.upstream_allow_private_hosts;
+    target.private_allowed = is_private_allowed(&target.url, allowed);
     // An IP literal host skips the DNS resolver, so check it here (S03).
-    check_upstream_host(&target.url, app.cfg.upstream_allow_private)
+    check_upstream_host(&target.url, allowed)
         .map_err(|e| error_response(StatusCode::BAD_REQUEST, "bad_upstream", &e))?;
     Ok(target)
 }
@@ -511,7 +539,7 @@ async fn passthrough(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
     };
     let secret = bearer_secret(&target.headers);
     let res = app
-        .http
+        .client_for(&target)
         .post(&target.url)
         .headers(target.headers)
         .body(body)
@@ -942,7 +970,7 @@ async fn delta(
     // 4. Forward and stream, then commit.
     let secret = bearer_secret(&target.headers);
     let res = app
-        .http
+        .client_for(&target)
         .post(&target.url)
         .headers(target.headers)
         .body(body_str)
@@ -1206,10 +1234,10 @@ fn build_router(app: Arc<App>) -> Router {
 /// idle time, headers or body). `timeout` caps one request end to end.
 ///
 /// Every host name goes through `GuardedResolver` with `lookup`, which
-/// refuses a blocked address. `no_proxy`: an `HTTP_PROXY` env var must not
-/// move the DNS lookup out of the guard.
-fn build_http_client(cfg: &Config, lookup: Lookup) -> reqwest::Client {
-    let resolver = GuardedResolver::new(lookup, cfg.upstream_allow_private);
+/// refuses a blocked address when `guard` is true. `no_proxy`: an
+/// `HTTP_PROXY` env var must not move the DNS lookup out of the guard.
+fn build_http_client(cfg: &Config, lookup: Lookup, guard: bool) -> reqwest::Client {
+    let resolver = GuardedResolver::new(lookup, !guard);
     reqwest::Client::builder()
         .dns_resolver(Arc::new(resolver))
         .no_proxy()
@@ -1257,14 +1285,7 @@ async fn main() {
         }
     };
 
-    let http = build_http_client(&cfg, system_lookup());
-
-    let app = Arc::new(App {
-        cfg,
-        http,
-        sessions: Mutex::new(HashMap::new()),
-        media: Mutex::new(HashMap::new()),
-    });
+    let app = Arc::new(App::new(cfg, system_lookup()));
 
     let router = build_router(app);
 
@@ -1317,8 +1338,8 @@ mod tests {
             upstream_idle_timeout: DEFAULT_UPSTREAM_IDLE_TIMEOUT,
             upstream_total_timeout: DEFAULT_UPSTREAM_TOTAL_TIMEOUT,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            // The test upstreams listen on 127.0.0.1.
-            upstream_allow_private: true,
+            // The test upstreams listen on 127.0.0.1, on any port.
+            upstream_allow_private_hosts: vec!["127.0.0.1".into()],
         }
     }
 
@@ -1337,13 +1358,7 @@ mod tests {
 
     /// An app with the production HTTP client for `cfg` and `fake_lookup`.
     fn app_from(cfg: Config) -> Arc<App> {
-        let http = build_http_client(&cfg, fake_lookup());
-        Arc::new(App {
-            cfg,
-            http,
-            sessions: Mutex::new(HashMap::new()),
-            media: Mutex::new(HashMap::new()),
-        })
+        Arc::new(App::new(cfg, fake_lookup()))
     }
 
     /// Read the whole proxy reply. Ok: the text. Err: the text before the
@@ -3134,7 +3149,7 @@ mod tests {
         // A name that the fake DNS resolves to 127.0.0.1, and IP literals.
         let named = format!("http://internal.example:{port}/v1");
         let mut cfg = test_config(format!("{up}/v1/chat/completions"));
-        cfg.upstream_allow_private = false;
+        cfg.upstream_allow_private_hosts = vec![];
         let app = app_from(cfg);
         let base = spawn_proxy(app.clone()).await;
         let client = test_client();
@@ -3171,19 +3186,45 @@ mod tests {
             assert!(!s.in_flight, "in_flight must be cleared");
         }
 
-        // Opt-in: the same name works when private upstreams are allowed.
+        // Opt-in per host: a listed name works, on both routes. Every other
+        // private host, and the same address by a name or form that is not
+        // listed, keeps the guard.
         let mut cfg = test_config(format!("{up}/v1/chat/completions"));
-        cfg.upstream_allow_private = true;
+        cfg.upstream_allow_private_hosts = vec![format!("internal.example:{port}")];
         let base = spawn_proxy(app_from(cfg)).await;
-        let r = client
-            .post(format!("{base}/v1/delta/chat/completions"))
-            .header("x-delta-upstream", &named)
-            .json(&delta_body("s-ok", "t1"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::OK);
-        assert!(parse_delta_done(&r.text().await.unwrap()).is_some());
+        for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
+            let r = client
+                .post(format!("{base}{path}"))
+                .header("x-delta-upstream", &named)
+                .json(&delta_body("s-ok", "t1"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{path}");
+            let _ = r.text().await.unwrap();
+        }
+        assert_eq!(seen.lock().await.len(), 2);
+        let others = [
+            format!("http://other.example:{port}/v1"),
+            format!(
+                "http://internal.example:{}/v1",
+                port.parse::<u16>().unwrap() ^ 1
+            ),
+            format!("{up}/v1"),
+            format!("http://[::ffff:127.0.0.1]:{port}/v1"),
+            "http://169.254.169.254/latest".to_string(),
+        ];
+        for target in &others {
+            let r = client
+                .post(format!("{base}/v1/chat/completions"))
+                .header("x-delta-upstream", target)
+                .json(&json!({"model": "m", "messages": []}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{target}");
+        }
+        assert_eq!(seen.lock().await.len(), 2, "no other host was reached");
     }
 
     /// An upstream that answers each path with a fixed non-2xx reply:

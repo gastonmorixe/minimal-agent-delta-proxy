@@ -9,7 +9,7 @@ use serde::Deserialize;
 use crate::auth::ProxyKey;
 use crate::home;
 use crate::jsonc::read_jsonc;
-use crate::upstream::normalize_upstream;
+use crate::upstream::{normalize_allowed_host, normalize_upstream};
 
 pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
 pub const DEFAULT_MEDIA_TTL: Duration = Duration::from_secs(24 * 3600);
@@ -17,7 +17,7 @@ pub const DEFAULT_MEDIA_CAP_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_PORT: u16 = 8787;
 pub const DEFAULT_MAX_BODY_MB: usize = 16;
 /// The longest wait for the next upstream bytes (headers or a body chunk).
-pub const DEFAULT_UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// The longest time for one upstream request, from connect to the last byte.
 pub const DEFAULT_UPSTREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// The most bytes of one upstream reply on the delta route.
@@ -40,9 +40,10 @@ pub struct Config {
     pub upstream_total_timeout: Duration,
     /// The most bytes of one upstream reply on the delta route.
     pub max_response_bytes: usize,
-    /// Allow an upstream on a loopback, private or link-local address.
-    /// Default false: the proxy refuses them (SSRF guard).
-    pub upstream_allow_private: bool,
+    /// Exact hosts (`host` or `host:port`, normalized) that may be on a
+    /// loopback, private or link-local address. Every other host keeps the
+    /// SSRF guard. Default empty.
+    pub upstream_allow_private_hosts: Vec<String>,
 }
 
 const KNOWN_CONFIG_FIELDS: &[&str] = &[
@@ -56,6 +57,8 @@ const KNOWN_CONFIG_FIELDS: &[&str] = &[
     "upstream_idle_timeout_secs",
     "upstream_total_timeout_secs",
     "max_response_mb",
+    "upstream_allow_private_hosts",
+    // Removed: known only so that the loader can refuse it with a message.
     "upstream_allow_private",
 ];
 
@@ -71,7 +74,9 @@ struct FileConfig {
     upstream_idle_timeout_secs: Option<u64>,
     upstream_total_timeout_secs: Option<u64>,
     max_response_mb: Option<usize>,
-    upstream_allow_private: Option<bool>,
+    upstream_allow_private_hosts: Option<Vec<String>>,
+    /// Removed key. Any value refuses to start.
+    upstream_allow_private: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -154,13 +159,26 @@ fn env_parse<T: std::str::FromStr>(env: &dyn Fn(&str) -> Option<String>, name: &
     env(name).and_then(|v| v.trim().parse().ok())
 }
 
-/// A boolean env var: `true`/`1`/`yes` or `false`/`0`/`no`. Else None.
-fn env_bool(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<bool> {
-    match env(name)?.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" => Some(true),
-        "false" | "0" | "no" => Some(false),
-        _ => None,
-    }
+/// The `upstream_allow_private_hosts` list: the env var (comma separated)
+/// wins over the file. Each entry is normalized. Err: refuse to start.
+fn load_allowed_hosts(
+    env: &dyn Fn(&str) -> Option<String>,
+    file: Option<Vec<String>>,
+) -> Result<Vec<String>, String> {
+    let raw: Vec<String> = match env("UPSTREAM_ALLOW_PRIVATE_HOSTS") {
+        Some(list) => list
+            .split(',')
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_string)
+            .collect(),
+        None => file.unwrap_or_default(),
+    };
+    raw.iter()
+        .map(|h| {
+            normalize_allowed_host(h).map_err(|e| format!("upstream_allow_private_hosts: {e}"))
+        })
+        .collect()
 }
 
 /// Build the config for a home dir. Returns the config, the port and notes
@@ -212,13 +230,26 @@ pub fn load_config(
         .filter(|m| *m > 0)
         .map(|m| m * 1024 * 1024)
         .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
-    let upstream_allow_private = env_bool(env, "UPSTREAM_ALLOW_PRIVATE")
-        .or(file.upstream_allow_private)
-        .unwrap_or(false);
-    if upstream_allow_private {
-        notes.push(
-            "WARNING: upstream_allow_private is on: upstreams on loopback, private and link-local addresses are allowed".into(),
-        );
+    // The global switch was removed: it turned the SSRF guard off for every
+    // host. Refuse to start, so that no operator runs with a silent change.
+    if file.upstream_allow_private.is_some() {
+        return Err(format!(
+            "config key upstream_allow_private in {} was removed: list the exact hosts in \
+             upstream_allow_private_hosts (for example [\"192.168.1.20:8000\"]) and remove the key",
+            home::config_path(home).display()
+        ));
+    }
+    if env("UPSTREAM_ALLOW_PRIVATE").is_some() {
+        return Err("env var UPSTREAM_ALLOW_PRIVATE was removed: set \
+             UPSTREAM_ALLOW_PRIVATE_HOSTS to a comma list of exact hosts (host or host:port)"
+            .into());
+    }
+    let upstream_allow_private_hosts = load_allowed_hosts(env, file.upstream_allow_private_hosts)?;
+    if !upstream_allow_private_hosts.is_empty() {
+        notes.push(format!(
+            "WARNING: upstream_allow_private_hosts: these hosts may be on loopback, private or link-local addresses: {}",
+            upstream_allow_private_hosts.join(", ")
+        ));
     }
     let proxy_keys = load_proxy_keys(&home::keys_path(home), env)?;
     if proxy_keys.is_empty() {
@@ -243,7 +274,7 @@ pub fn load_config(
             upstream_idle_timeout,
             upstream_total_timeout,
             max_response_bytes,
-            upstream_allow_private,
+            upstream_allow_private_hosts,
         },
         port,
         notes,
@@ -374,35 +405,80 @@ mod tests {
         assert!(cfg.upstream_url.is_none());
         assert_eq!(cfg.max_body_mb, DEFAULT_MAX_BODY_MB);
         assert_eq!(cfg.media_cap_bytes, DEFAULT_MEDIA_CAP_BYTES);
-        assert_eq!(cfg.upstream_idle_timeout, Duration::from_secs(120));
+        assert_eq!(cfg.upstream_idle_timeout, Duration::from_secs(300));
         assert_eq!(cfg.upstream_total_timeout, Duration::from_secs(15 * 60));
         assert_eq!(cfg.max_response_bytes, 64 * 1024 * 1024);
-        assert!(!cfg.upstream_allow_private);
+        assert!(cfg.upstream_allow_private_hosts.is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn allowed(cfg: &Config) -> Vec<String> {
+        cfg.upstream_allow_private_hosts
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn test_config_upstream_allow_private_hosts() {
+        let home = test_home("allowprivatehosts");
+        init_home(&home).unwrap();
+        std::fs::write(
+            home::config_path(&home),
+            r#"{"upstream_allow_private_hosts": ["LLM.lan:8000", "127.1", "[::1]"]}"#,
+        )
+        .unwrap();
+        let (cfg, _, notes) = load_config(&home, &no_env).unwrap();
+        assert_eq!(allowed(&cfg), ["llm.lan:8000", "127.0.0.1", "[::1]"]);
+        assert!(!notes.iter().any(|n| n.contains("unknown")), "{notes:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("upstream_allow_private_hosts")),
+            "{notes:?}"
+        );
+        // Env wins over the file. An empty env list allows nothing.
+        let env = |k: &str| {
+            (k == "UPSTREAM_ALLOW_PRIVATE_HOSTS").then(|| " a.lan , b.lan:9,".to_string())
+        };
+        let (cfg, _, _) = load_config(&home, &env).unwrap();
+        assert_eq!(allowed(&cfg), ["a.lan", "b.lan:9"]);
+        let env = |k: &str| (k == "UPSTREAM_ALLOW_PRIVATE_HOSTS").then(String::new);
+        let (cfg, _, _) = load_config(&home, &env).unwrap();
+        assert!(cfg.upstream_allow_private_hosts.is_empty());
+        // An entry with a scheme, a path or a user refuses to start.
+        for bad in ["http://a.lan", "a.lan/v1", "u@a.lan"] {
+            let env = move |k: &str| (k == "UPSTREAM_ALLOW_PRIVATE_HOSTS").then(|| bad.into());
+            let err = load_config(&home, &env).err().expect(bad);
+            assert!(err.contains("upstream_allow_private_hosts"), "{bad}: {err}");
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
-    fn test_config_upstream_allow_private() {
-        let home = test_home("allowprivate");
+    fn test_config_default_allows_no_private_host() {
+        let home = test_home("allowprivatedefault");
+        init_home(&home).unwrap();
+        let (cfg, _, _) = load_config(&home, &no_env).unwrap();
+        assert!(cfg.upstream_allow_private_hosts.is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_config_old_upstream_allow_private_refuses_to_start() {
+        let home = test_home("allowprivateold");
         init_home(&home).unwrap();
         std::fs::write(
             home::config_path(&home),
-            r#"{"upstream_allow_private": true}"#,
+            r#"{"upstream_allow_private": false}"#,
         )
         .unwrap();
-        let (cfg, _, notes) = load_config(&home, &no_env).unwrap();
-        assert!(cfg.upstream_allow_private);
-        assert!(!notes.iter().any(|n| n.contains("unknown")), "{notes:?}");
-        assert!(
-            notes.iter().any(|n| n.contains("upstream_allow_private")),
-            "{notes:?}"
-        );
-        // Env wins over the file.
-        for (v, want) in [("false", false), ("0", false), ("true", true), ("1", true)] {
-            let env = move |k: &str| (k == "UPSTREAM_ALLOW_PRIVATE").then(|| v.to_string());
-            let (cfg, _, _) = load_config(&home, &env).unwrap();
-            assert_eq!(cfg.upstream_allow_private, want, "{v}");
-        }
+        let err = load_config(&home, &no_env).err().expect("file key");
+        assert!(err.contains("upstream_allow_private_hosts"), "{err}");
+        std::fs::write(home::config_path(&home), "{}").unwrap();
+        let env = |k: &str| (k == "UPSTREAM_ALLOW_PRIVATE").then(|| "true".to_string());
+        let err = load_config(&home, &env).err().expect("env var");
+        assert!(err.contains("UPSTREAM_ALLOW_PRIVATE_HOSTS"), "{err}");
         let _ = std::fs::remove_dir_all(&home);
     }
 

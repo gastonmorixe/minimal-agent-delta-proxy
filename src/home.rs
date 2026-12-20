@@ -19,10 +19,10 @@ pub const CONFIG_TEMPLATE: &str = r#"// delta-proxy config (JSONC: comments and 
   // "session_ttl_secs": 86400,                            // env SESSION_TTL_SECS
   // "media_ttl_secs": 86400,                              // env MEDIA_TTL_SECS
   // "media_cap_mb": 256,                                  // env MEDIA_CAP_MB
-  // "upstream_idle_timeout_secs": 120,                    // env UPSTREAM_IDLE_TIMEOUT_SECS (wait for the next upstream bytes)
+  // "upstream_idle_timeout_secs": 300,                    // env UPSTREAM_IDLE_TIMEOUT_SECS (wait for the next upstream bytes)
   // "upstream_total_timeout_secs": 900,                   // env UPSTREAM_TOTAL_TIMEOUT_SECS (one upstream request, end to end)
   // "max_response_mb": 64,                                // env MAX_RESPONSE_MB (one upstream reply on the delta route)
-  // "upstream_allow_private": false,                      // env UPSTREAM_ALLOW_PRIVATE (true: allow loopback, private and link-local upstreams)
+  // "upstream_allow_private_hosts": [],                  // env UPSTREAM_ALLOW_PRIVATE_HOSTS (comma list: exact host or host:port that may be private)
 }
 "#;
 

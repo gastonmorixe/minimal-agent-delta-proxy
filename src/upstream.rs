@@ -76,11 +76,53 @@ fn embedded_v4(ip: &Ipv6Addr) -> Option<Ipv4Addr> {
     (mapped || compatible || nat64).then_some(v4(seg[6], seg[7]))
 }
 
+/// Normalize one `upstream_allow_private_hosts` entry: a host or a
+/// host:port, with no scheme, user, path or query. The host is lowercased,
+/// and an IPv4 form (`127.1`, `0x7f.0.0.1`) becomes the dotted form, the
+/// same as in an upstream URL. Err: the reason.
+pub fn normalize_allowed_host(entry: &str) -> Result<String, String> {
+    let e = entry.trim();
+    if e.is_empty() || e.contains(['/', '@', '?', '#', ' ']) {
+        return Err(format!("{entry:?} is not a host or host:port"));
+    }
+    let u = reqwest::Url::parse(&format!("http://{e}/"))
+        .map_err(|_| format!("{entry:?} is not a host or host:port"))?;
+    let host = u
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| format!("{entry:?} has no host"))?;
+    // The URL parser drops the scheme port 80. Keep it when it was written.
+    let port = u.port().or_else(|| e.ends_with(":80").then_some(80));
+    Ok(match port {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_string(),
+    })
+}
+
+/// True when the host of a normalized upstream URL is in `allowed`
+/// (entries from `normalize_allowed_host`). A `host` entry matches every
+/// port. A `host:port` entry matches that port only.
+pub fn is_private_allowed(url: &str, allowed: &[String]) -> bool {
+    if allowed.is_empty() {
+        return false;
+    }
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let with_port = u.port_or_known_default().map(|p| format!("{host}:{p}"));
+    allowed
+        .iter()
+        .any(|a| a == host || Some(a) == with_port.as_ref())
+}
+
 /// Check the host of a normalized upstream URL when it is an IP literal.
 /// The DNS resolver is not called for an IP literal, so this is the only
-/// check for it. Err: `BLOCKED_UPSTREAM`.
-pub fn check_upstream_host(url: &str, allow_private: bool) -> Result<(), String> {
-    if allow_private {
+/// check for it. A host in `allowed` is not checked. Err: `BLOCKED_UPSTREAM`.
+pub fn check_upstream_host(url: &str, allowed: &[String]) -> Result<(), String> {
+    if is_private_allowed(url, allowed) {
         return Ok(());
     }
     let u = reqwest::Url::parse(url).map_err(|_| BLOCKED_UPSTREAM.to_string())?;
@@ -200,6 +242,9 @@ pub struct Target {
     pub url: String,
     pub tenant: String,
     pub headers: HeaderMap,
+    /// True when the host is in `upstream_allow_private_hosts`: the request
+    /// uses the client with no address guard.
+    pub private_allowed: bool,
 }
 
 /// Resolve the upstream URL, the tenant and the upstream headers.
@@ -242,6 +287,7 @@ pub fn resolve_target(
         url,
         tenant,
         headers,
+        private_allowed: false,
     })
 }
 
@@ -348,8 +394,7 @@ mod tests {
         ];
         for u in bad {
             let url = normalize_upstream(u).unwrap();
-            assert!(check_upstream_host(&url, false).is_err(), "{u}");
-            assert!(check_upstream_host(&url, true).is_ok(), "opt-in: {u}");
+            assert!(check_upstream_host(&url, &[]).is_err(), "{u}");
         }
         // Decimal, hex, short, octal and trailing-dot IPv4 hosts normalize
         // to the dotted form, then are checked.
@@ -361,7 +406,7 @@ mod tests {
             "127.0.0.1.",
         ] {
             let url = normalize_upstream(&format!("http://{host}/v1")).unwrap();
-            assert!(check_upstream_host(&url, false).is_err(), "{host}: {url}");
+            assert!(check_upstream_host(&url, &[]).is_err(), "{host}: {url}");
         }
         for u in [
             "https://api.example.com/v1",
@@ -369,11 +414,65 @@ mod tests {
             "http://[2606:4700::1111]/v1",
         ] {
             let url = normalize_upstream(u).unwrap();
-            assert!(check_upstream_host(&url, false).is_ok(), "{u}");
+            assert!(check_upstream_host(&url, &[]).is_ok(), "{u}");
         }
         // The error text is generic: no address.
-        let e = check_upstream_host("http://10.0.0.1/chat/completions", false).unwrap_err();
+        let e = check_upstream_host("http://10.0.0.1/chat/completions", &[]).unwrap_err();
         assert!(!e.contains("10.0.0.1"), "{e}");
+    }
+
+    #[test]
+    fn test_private_host_list_is_exact() {
+        let list: Vec<String> = ["llm.lan", "127.0.0.1:8000", "[::1]"]
+            .iter()
+            .map(|e| normalize_allowed_host(e).unwrap())
+            .collect();
+        let check = |u: &str| check_upstream_host(&normalize_upstream(u).unwrap(), &list);
+        let allowed = |u: &str| is_private_allowed(&normalize_upstream(u).unwrap(), &list);
+        // A listed host, on any port. A listed host:port, on that port only.
+        for u in [
+            "http://llm.lan/v1",
+            "http://LLM.lan:9000/v1",
+            "http://127.0.0.1:8000/v1",
+            "http://127.1:8000/v1",
+            "http://[::1]:7/v1",
+        ] {
+            assert!(allowed(u), "{u}");
+            assert!(check(u).is_ok(), "{u}");
+        }
+        // Every other host keeps the guard.
+        for u in [
+            "http://127.0.0.1:8001/v1",
+            "http://127.0.0.1/v1",
+            "http://10.0.0.1/v1",
+            "http://169.254.169.254/latest",
+            "http://[::ffff:127.0.0.1]:8000/v1",
+        ] {
+            assert!(!allowed(u), "{u}");
+            assert!(check(u).is_err(), "{u}");
+        }
+        for u in [
+            "http://llm.lan.evil/v1",
+            "http://sub.llm.lan/v1",
+            "http://lan/v1",
+        ] {
+            assert!(!allowed(u), "{u}");
+        }
+        // Entry forms.
+        assert_eq!(normalize_allowed_host("LLM.Lan").unwrap(), "llm.lan");
+        assert_eq!(normalize_allowed_host("a.lan:80").unwrap(), "a.lan:80");
+        assert_eq!(normalize_allowed_host("0x7f.1:9").unwrap(), "127.0.0.1:9");
+        for bad in [
+            "",
+            " ",
+            "http://a.lan",
+            "a.lan/v1",
+            "u@a.lan",
+            "a.lan?x",
+            "a.lan:x",
+        ] {
+            assert!(normalize_allowed_host(bad).is_err(), "{bad:?}");
+        }
     }
 
     /// A lookup that gives `addrs` for every name.
