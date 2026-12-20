@@ -16,8 +16,11 @@ pub const BLOCKED_UPSTREAM: &str = "upstream address is not allowed";
 
 /// True when an upstream must not use `ip`: loopback, private (RFC 1918),
 /// link-local (with 169.254.169.254), CGNAT 100.64/10, unspecified,
-/// multicast, broadcast, reserved 240/4, unique-local fc00::/7, site-local
-/// fec0::/10, and the IPv4 forms inside IPv6 (mapped, compatible, NAT64).
+/// multicast, broadcast, reserved 240/4, benchmarking 198.18/15, IETF
+/// 192.0.0/24, the TEST-NETs, unique-local fc00::/7, site-local fec0::/10,
+/// Teredo 2001::/32, NAT64 local use 64:ff9b:1::/48, SIIT ::ffff:0:0/96,
+/// documentation 2001:db8::/32, discard-only 100::/64, and the IPv4 forms
+/// inside IPv6 (mapped, compatible, NAT64, 6to4).
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_v4(v4),
@@ -26,12 +29,16 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
 }
 
 fn is_blocked_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
+    let [a, b, c, _] = ip.octets();
     a == 0 // 0.0.0.0/8, with the unspecified address
         || ip.is_loopback() // 127/8
         || ip.is_private() // 10/8, 172.16/12, 192.168/16
         || ip.is_link_local() // 169.254/16
         || (a == 100 && (b & 0xc0) == 64) // CGNAT 100.64/10
+        || (a == 198 && (b & 0xfe) == 18) // benchmarking 198.18/15
+        || (a == 192 && b == 0 && (c == 0 || c == 2)) // IETF 192.0.0/24, TEST-NET-1
+        || (a == 198 && b == 51 && c == 100) // TEST-NET-2
+        || (a == 203 && b == 0 && c == 113) // TEST-NET-3
         || ip.is_multicast() // 224/4
         || a >= 240 // reserved 240/4 and broadcast
 }
@@ -47,22 +54,26 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
         || (seg[0] & 0xffc0) == 0xfec0 // site-local fec0::/10
         || (seg[0] & 0xff00) == 0xff00 // multicast ff00::/8
+        || (seg[0] == 0x2001 && seg[1] == 0) // Teredo 2001::/32
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation 2001:db8::/32
+        || seg[..3] == [0x64, 0xff9b, 1] // NAT64 local use 64:ff9b:1::/48
+        || (seg[..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0) // SIIT ::ffff:0:0/96
+        || seg[..4] == [0x100, 0, 0, 0] // discard-only 100::/64
 }
 
 /// The IPv4 address inside an IPv4-mapped (`::ffff:a.b.c.d`),
-/// IPv4-compatible (`::a.b.c.d`) or NAT64 (`64:ff9b::a.b.c.d`) address.
+/// IPv4-compatible (`::a.b.c.d`), NAT64 (`64:ff9b::a.b.c.d`) or 6to4
+/// (`2002:aabb:ccdd::`) address.
 fn embedded_v4(ip: &Ipv6Addr) -> Option<Ipv4Addr> {
     let seg = ip.segments();
-    let tail = Ipv4Addr::new(
-        (seg[6] >> 8) as u8,
-        seg[6] as u8,
-        (seg[7] >> 8) as u8,
-        seg[7] as u8,
-    );
+    let v4 = |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+    if seg[0] == 0x2002 {
+        return Some(v4(seg[1], seg[2]));
+    }
     let mapped = seg[..5] == [0; 5] && seg[5] == 0xffff;
     let compatible = seg[..6] == [0; 6] && !ip.is_unspecified() && !ip.is_loopback();
     let nat64 = seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
-    (mapped || compatible || nat64).then_some(tail)
+    (mapped || compatible || nat64).then_some(v4(seg[6], seg[7]))
 }
 
 /// Check the host of a normalized upstream URL when it is an IP literal.
@@ -272,6 +283,26 @@ mod tests {
             "::ffff:169.254.169.254",
             "::127.0.0.1",
             "64:ff9b::a9fe:a9fe",
+            // Benchmarking, IETF protocol and documentation ranges.
+            "198.18.0.1",
+            "198.19.255.255",
+            "192.0.0.8",
+            "192.0.2.1",
+            "198.51.100.7",
+            "203.0.113.9",
+            // 6to4 with a blocked IPv4 inside.
+            "2002:7f00:1::",
+            "2002:a00:1::1",
+            "2002:a9fe:a9fe::",
+            // Teredo, NAT64 local use, SIIT, documentation, discard-only.
+            "2001::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "64:ff9b:1::a00:1",
+            "64:ff9b:1::808:808",
+            "::ffff:0:a00:1",
+            "::ffff:0:808:808",
+            "2001:db8::1",
+            "100::1",
         ];
         for b in blocked {
             assert!(is_blocked_ip(ip(b)), "{b} must be blocked");
@@ -288,6 +319,17 @@ mod tests {
             "2606:4700::1111",
             "2001:4860:4860::8888",
             "::ffff:8.8.8.8",
+            "198.17.255.255",
+            "198.20.0.1",
+            "192.0.1.1",
+            "198.51.101.1",
+            "203.0.114.1",
+            // 6to4 with a public IPv4 inside.
+            "2002:808:808::1",
+            "2001:1::1",
+            "2001:db9::1",
+            "64:ff9b:2::1",
+            "100:0:0:1::1",
         ];
         for a in allowed {
             assert!(!is_blocked_ip(ip(a)), "{a} must be allowed");
@@ -309,9 +351,18 @@ mod tests {
             assert!(check_upstream_host(&url, false).is_err(), "{u}");
             assert!(check_upstream_host(&url, true).is_ok(), "opt-in: {u}");
         }
-        // A decimal IPv4 host normalizes to the dotted form, then is checked.
-        let url = normalize_upstream("http://2130706433/v1").unwrap();
-        assert!(check_upstream_host(&url, false).is_err(), "{url}");
+        // Decimal, hex, short, octal and trailing-dot IPv4 hosts normalize
+        // to the dotted form, then are checked.
+        for host in [
+            "2130706433",
+            "0x7f.1",
+            "127.1",
+            "017700000001",
+            "127.0.0.1.",
+        ] {
+            let url = normalize_upstream(&format!("http://{host}/v1")).unwrap();
+            assert!(check_upstream_host(&url, false).is_err(), "{host}: {url}");
+        }
         for u in [
             "https://api.example.com/v1",
             "https://8.8.8.8/v1",
@@ -323,6 +374,45 @@ mod tests {
         // The error text is generic: no address.
         let e = check_upstream_host("http://10.0.0.1/chat/completions", false).unwrap_err();
         assert!(!e.contains("10.0.0.1"), "{e}");
+    }
+
+    /// A lookup that gives `addrs` for every name.
+    fn stub_lookup(addrs: &'static [&'static str]) -> Lookup {
+        Arc::new(move |_host: String| {
+            Box::pin(async move {
+                Ok(addrs
+                    .iter()
+                    .map(|a| SocketAddr::new(a.parse().unwrap(), 0))
+                    .collect())
+            })
+        })
+    }
+
+    async fn resolve_with(addrs: &'static [&'static str]) -> Result<Vec<SocketAddr>, String> {
+        let r = GuardedResolver::new(stub_lookup(addrs), false);
+        let name: Name = "api.example".parse().unwrap();
+        match r.resolve(name).await {
+            Ok(a) => Ok(a.collect()),
+            Err(e) => Err(if is_blocked_error(e.as_ref()) {
+                "blocked".into()
+            } else {
+                e.to_string()
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_guarded_resolver_rejects_a_mixed_answer() {
+        assert_eq!(
+            resolve_with(&["8.8.8.8", "10.0.0.1"]).await.unwrap_err(),
+            "blocked"
+        );
+        assert_eq!(
+            resolve_with(&["10.0.0.1", "8.8.8.8"]).await.unwrap_err(),
+            "blocked"
+        );
+        let ok = resolve_with(&["8.8.8.8", "1.1.1.1"]).await.unwrap();
+        assert_eq!(ok.len(), 2);
     }
 
     #[test]
