@@ -19,6 +19,8 @@ pub const CONFIG_TEMPLATE: &str = r#"// delta-proxy config (JSONC: comments and 
   // "session_ttl_secs": 86400,                            // env SESSION_TTL_SECS
   // "media_ttl_secs": 86400,                              // env MEDIA_TTL_SECS
   // "media_cap_mb": 256,                                  // env MEDIA_CAP_MB
+  // "upstream_idle_timeout_secs": 120,                    // env UPSTREAM_IDLE_TIMEOUT_SECS (wait for the next upstream bytes)
+  // "upstream_total_timeout_secs": 900,                   // env UPSTREAM_TOTAL_TIMEOUT_SECS (one upstream request, end to end)
 }
 "#;
 

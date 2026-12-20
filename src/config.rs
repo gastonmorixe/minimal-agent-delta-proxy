@@ -16,6 +16,10 @@ pub const DEFAULT_MEDIA_TTL: Duration = Duration::from_secs(24 * 3600);
 pub const DEFAULT_MEDIA_CAP_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_PORT: u16 = 8787;
 pub const DEFAULT_MAX_BODY_MB: usize = 16;
+/// The longest wait for the next upstream bytes (headers or a body chunk).
+pub const DEFAULT_UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// The longest time for one upstream request, from connect to the last byte.
+pub const DEFAULT_UPSTREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone)]
 pub struct Config {
@@ -28,6 +32,10 @@ pub struct Config {
     pub session_ttl: Duration,
     pub media_ttl: Duration,
     pub media_cap_bytes: usize,
+    /// Idle (read) timeout between upstream bytes.
+    pub upstream_idle_timeout: Duration,
+    /// Total timeout of one upstream request.
+    pub upstream_total_timeout: Duration,
 }
 
 const KNOWN_CONFIG_FIELDS: &[&str] = &[
@@ -38,6 +46,8 @@ const KNOWN_CONFIG_FIELDS: &[&str] = &[
     "session_ttl_secs",
     "media_ttl_secs",
     "media_cap_mb",
+    "upstream_idle_timeout_secs",
+    "upstream_total_timeout_secs",
 ];
 
 #[derive(Deserialize, Default)]
@@ -49,6 +59,8 @@ struct FileConfig {
     session_ttl_secs: Option<u64>,
     media_ttl_secs: Option<u64>,
     media_cap_mb: Option<usize>,
+    upstream_idle_timeout_secs: Option<u64>,
+    upstream_total_timeout_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -165,6 +177,16 @@ pub fn load_config(
         .or(file.media_cap_mb)
         .map(|m| m * 1024 * 1024)
         .unwrap_or(DEFAULT_MEDIA_CAP_BYTES);
+    let upstream_idle_timeout = env_parse(env, "UPSTREAM_IDLE_TIMEOUT_SECS")
+        .or(file.upstream_idle_timeout_secs)
+        .filter(|s| *s > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_UPSTREAM_IDLE_TIMEOUT);
+    let upstream_total_timeout = env_parse(env, "UPSTREAM_TOTAL_TIMEOUT_SECS")
+        .or(file.upstream_total_timeout_secs)
+        .filter(|s| *s > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_UPSTREAM_TOTAL_TIMEOUT);
     let proxy_keys = load_proxy_keys(&home::keys_path(home), env)?;
     if proxy_keys.is_empty() {
         notes.push(
@@ -185,6 +207,8 @@ pub fn load_config(
             session_ttl,
             media_ttl,
             media_cap_bytes,
+            upstream_idle_timeout,
+            upstream_total_timeout,
         },
         port,
         notes,
@@ -315,6 +339,32 @@ mod tests {
         assert!(cfg.upstream_url.is_none());
         assert_eq!(cfg.max_body_mb, DEFAULT_MAX_BODY_MB);
         assert_eq!(cfg.media_cap_bytes, DEFAULT_MEDIA_CAP_BYTES);
+        assert_eq!(cfg.upstream_idle_timeout, Duration::from_secs(120));
+        assert_eq!(cfg.upstream_total_timeout, Duration::from_secs(15 * 60));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_config_timeouts_from_file_and_env() {
+        let home = test_home("timeouts");
+        init_home(&home).unwrap();
+        std::fs::write(
+            home::config_path(&home),
+            r#"{"upstream_idle_timeout_secs": 30, "upstream_total_timeout_secs": 600}"#,
+        )
+        .unwrap();
+        let (cfg, _, notes) = load_config(&home, &no_env).unwrap();
+        assert_eq!(cfg.upstream_idle_timeout, Duration::from_secs(30));
+        assert_eq!(cfg.upstream_total_timeout, Duration::from_secs(600));
+        assert!(!notes.iter().any(|n| n.contains("unknown")), "{notes:?}");
+        let env = |k: &str| match k {
+            "UPSTREAM_IDLE_TIMEOUT_SECS" => Some("5".to_string()),
+            "UPSTREAM_TOTAL_TIMEOUT_SECS" => Some("60".to_string()),
+            _ => None,
+        };
+        let (cfg, _, _) = load_config(&home, &env).unwrap();
+        assert_eq!(cfg.upstream_idle_timeout, Duration::from_secs(5));
+        assert_eq!(cfg.upstream_total_timeout, Duration::from_secs(60));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

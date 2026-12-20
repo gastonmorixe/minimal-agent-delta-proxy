@@ -83,7 +83,10 @@ use tokio::sync::Mutex;
 use crate::auth::match_proxy_key;
 use crate::config::Config;
 #[cfg(test)]
-use crate::config::{DEFAULT_MEDIA_CAP_BYTES, DEFAULT_MEDIA_TTL, DEFAULT_SESSION_TTL};
+use crate::config::{
+    DEFAULT_MEDIA_CAP_BYTES, DEFAULT_MEDIA_TTL, DEFAULT_SESSION_TTL, DEFAULT_UPSTREAM_IDLE_TIMEOUT,
+    DEFAULT_UPSTREAM_TOTAL_TIMEOUT,
+};
 use crate::upstream::{resolve_target, scoped_key, Target};
 
 const PROXY_KEY_HEADER: &str = "x-delta-proxy-key";
@@ -861,7 +864,13 @@ async fn delta(
                 }
                 Err(e) => {
                     stream_ok = false;
-                    let _ = tx.send(Err(std::io::Error::other(e))).await;
+                    let code = if e.is_timeout() {
+                        "upstream_timeout"
+                    } else {
+                        "upstream_error"
+                    };
+                    eprintln!("delta-proxy: upstream stream {code}: {:?}", e.without_url());
+                    fail_stream(&tx, trailing_newlines, code).await;
                     break;
                 }
             }
@@ -889,14 +898,9 @@ async fn delta(
                         prefix_len: s.messages.len(),
                         usage,
                     };
-                    let sep = match trailing_newlines {
-                        0 => "\n\n",
-                        1 => "\n",
-                        _ => "",
-                    };
-                    Some(format!(
-                        "{sep}data: {}\n\n",
-                        serde_json::to_string(&done).unwrap()
+                    Some(sse_event(
+                        trailing_newlines,
+                        &serde_json::to_string(&done).unwrap(),
                     ))
                 } else {
                     None
@@ -927,6 +931,43 @@ async fn delta(
         .unwrap()
 }
 
+/// One SSE `data:` event. `trailing_newlines` is the count of `\n` at the
+/// end of the bytes sent so far (0, 1 or 2): the event starts after a blank line.
+fn sse_event(trailing_newlines: u8, data: &str) -> String {
+    let sep = match trailing_newlines {
+        0 => "\n\n",
+        1 => "\n",
+        _ => "",
+    };
+    format!("{sep}data: {data}\n\n")
+}
+
+/// End a delta stream on failure: one SSE error event with a fixed code,
+/// then a stream error, so the client sees the failure and no `delta.done`.
+async fn fail_stream(
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    trailing_newlines: u8,
+    code: &'static str,
+) {
+    let event = json!({"error": {"code": code, "message": "upstream stream failed"}});
+    let _ = tx
+        .send(Ok(Bytes::from(sse_event(
+            trailing_newlines,
+            &event.to_string(),
+        ))))
+        .await;
+    // hyper drops a written frame when the body error comes in the same
+    // poll. Wait (bounded) until the body took the event, then let it flush.
+    for _ in 0..200 {
+        if tx.is_closed() || tx.capacity() == tx.max_capacity() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = tx.send(Err(std::io::Error::other(code))).await;
+}
+
 async fn release(app: &Arc<App>, sid: &str) {
     let mut sessions = app.sessions.lock().await;
     if let Some(s) = sessions.get_mut(sid) {
@@ -949,6 +990,19 @@ fn build_router(app: Arc<App>) -> Router {
         .layer(axum::extract::DefaultBodyLimit::max(max_body))
         .layer(tower_http::decompression::RequestDecompressionLayer::new())
         .with_state(app)
+}
+
+/// The upstream HTTP client. `read_timeout` ends a stall (no bytes for the
+/// idle time, headers or body). `timeout` caps one request end to end.
+fn build_http_client(cfg: &Config) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(cfg.upstream_idle_timeout)
+        .timeout(cfg.upstream_total_timeout)
+        // Never follow an upstream redirect: it could carry Authorization elsewhere.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("http client")
 }
 
 /// Resolve the home dir, make its layout, and load the config. Prints each
@@ -986,12 +1040,7 @@ async fn main() {
         }
     };
 
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        // Never follow an upstream redirect: it could carry Authorization elsewhere.
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("http client");
+    let http = build_http_client(&cfg);
 
     let app = Arc::new(App {
         cfg,
@@ -1032,20 +1081,116 @@ mod tests {
         media_cap_bytes: usize,
         proxy_keys: Vec<ProxyKey>,
     ) -> Arc<App> {
+        let mut cfg = test_config(upstream_url);
+        cfg.media_cap_bytes = media_cap_bytes;
+        cfg.proxy_keys = proxy_keys;
+        app_from(cfg)
+    }
+
+    /// The test config: default values and the test proxy key.
+    fn test_config(upstream_url: String) -> Config {
+        Config {
+            upstream_url: Some(upstream_url),
+            upstream_key: None,
+            proxy_keys: vec![ProxyKey::new("test", TEST_KEY)],
+            max_body_mb: 16,
+            session_ttl: DEFAULT_SESSION_TTL,
+            media_ttl: DEFAULT_MEDIA_TTL,
+            media_cap_bytes: DEFAULT_MEDIA_CAP_BYTES,
+            upstream_idle_timeout: DEFAULT_UPSTREAM_IDLE_TIMEOUT,
+            upstream_total_timeout: DEFAULT_UPSTREAM_TOTAL_TIMEOUT,
+        }
+    }
+
+    /// An app with the production HTTP client for `cfg`.
+    fn app_from(cfg: Config) -> Arc<App> {
+        let http = build_http_client(&cfg);
         Arc::new(App {
-            cfg: Config {
-                upstream_url: Some(upstream_url),
-                upstream_key: None,
-                proxy_keys,
-                max_body_mb: 16,
-                session_ttl: DEFAULT_SESSION_TTL,
-                media_ttl: DEFAULT_MEDIA_TTL,
-                media_cap_bytes,
-            },
-            http: reqwest::Client::new(),
+            cfg,
+            http,
             sessions: Mutex::new(HashMap::new()),
             media: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Read the whole proxy reply. Ok: the text. Err: the text before the
+    /// stream error.
+    async fn read_all(r: reqwest::Response) -> Result<String, String> {
+        let mut s = r.bytes_stream();
+        let mut text = String::new();
+        while let Some(item) = s.next().await {
+            match item {
+                Ok(b) => text.push_str(&String::from_utf8_lossy(&b)),
+                Err(_) => return Err(text),
+            }
+        }
+        Ok(text)
+    }
+
+    /// The `error.code` of each SSE error event in `text`.
+    fn sse_error_codes(text: &str) -> Vec<String> {
+        text.lines()
+            .filter_map(|l| l.trim().strip_prefix("data:"))
+            .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
+            .filter_map(|v| v.pointer("/error/code")?.as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// An upstream that sends `first`, then sends `tick` every `every`
+    /// forever (or never, when `every` is None).
+    async fn spawn_slow_upstream(
+        first: &'static str,
+        tick: &'static str,
+        every: Option<Duration>,
+    ) -> String {
+        let upstream = Router::new().fallback(move || async move {
+            let head = futures_util::stream::once(async move {
+                Ok::<Bytes, std::io::Error>(Bytes::from_static(first.as_bytes()))
+            });
+            let rest = futures_util::stream::unfold((), move |()| async move {
+                match every {
+                    Some(d) => {
+                        tokio::time::sleep(d).await;
+                        Some((Ok(Bytes::from_static(tick.as_bytes())), ()))
+                    }
+                    None => futures_util::future::pending().await,
+                }
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(head.chain(rest)))
+                .unwrap()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+        format!("http://{addr}/v1/chat/completions")
+    }
+
+    /// Send one delta turn and wait at most 5 s for the whole reply.
+    async fn delta_turn_bounded(base: &str, sid: &str) -> Result<String, String> {
+        let r = test_client()
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&delta_body(sid, "t1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(5), read_all(r))
+            .await
+            .expect("the proxy must end a stalled stream")
+    }
+
+    /// Assert that the turn of `sid` committed nothing and is not in flight.
+    async fn assert_no_commit(app: &App, sid: &str) {
+        let sessions = app.sessions.lock().await;
+        let s = sessions.get(&tkey(app, sid)).unwrap();
+        assert!(!s.in_flight, "in_flight must be cleared");
+        assert!(s.messages.is_empty(), "nothing must be committed");
+        assert!(s.prefix_hash.is_empty());
     }
 
     /// A client that sends the valid test proxy key on every request.
@@ -2592,6 +2737,38 @@ mod tests {
         assert!(has_b, "A's ttl header evicted B's session");
         let has_media = app.media.lock().await.contains_key(&scoped_key(&tb, &sha));
         assert!(has_media, "A's ttl header evicted B's media");
+    }
+
+    const CHUNK: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n";
+
+    #[tokio::test]
+    async fn test_http_idle_timeout_ends_stalled_stream_without_commit() {
+        let up = spawn_slow_upstream(CHUNK, CHUNK, None).await;
+        let mut cfg = test_config(up);
+        cfg.upstream_idle_timeout = Duration::from_millis(300);
+        let app = app_from(cfg);
+        let base = spawn_proxy(app.clone()).await;
+        let out = delta_turn_bounded(&base, "s-idle").await;
+        let text = out.as_ref().unwrap_or_else(|t| t);
+        assert!(parse_delta_done(text).is_none(), "no delta.done: {text}");
+        assert!(out.is_err(), "the stream must end with an error");
+        assert_eq!(sse_error_codes(text), ["upstream_timeout"], "{text}");
+        assert_no_commit(&app, "s-idle").await;
+    }
+
+    #[tokio::test]
+    async fn test_http_total_timeout_ends_trickling_stream_without_commit() {
+        let up = spawn_slow_upstream(CHUNK, CHUNK, Some(Duration::from_millis(50))).await;
+        let mut cfg = test_config(up);
+        cfg.upstream_total_timeout = Duration::from_millis(600);
+        let app = app_from(cfg);
+        let base = spawn_proxy(app.clone()).await;
+        let out = delta_turn_bounded(&base, "s-total").await;
+        let text = out.as_ref().unwrap_or_else(|t| t);
+        assert!(parse_delta_done(text).is_none(), "no delta.done");
+        assert!(out.is_err(), "the stream must end with an error");
+        assert_eq!(sse_error_codes(text), ["upstream_timeout"], "{text}");
+        assert_no_commit(&app, "s-total").await;
     }
 
     #[tokio::test]
