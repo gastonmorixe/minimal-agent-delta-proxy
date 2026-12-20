@@ -73,7 +73,11 @@ struct InFlightGuard {
 
 impl InFlightGuard {
     fn new(app: Arc<App>, sid: String) -> Self {
-        Self { app, sid, active: true }
+        Self {
+            app,
+            sid,
+            active: true,
+        }
     }
 
     fn disarm(&mut self) {
@@ -159,7 +163,13 @@ fn canonical(v: &Value) -> String {
             keys.sort();
             let parts: Vec<String> = keys
                 .iter()
-                .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap(), canonical(&map[*k])))
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap(),
+                        canonical(&map[*k])
+                    )
+                })
                 .collect();
             format!("{{{}}}", parts.join(","))
         }
@@ -232,11 +242,7 @@ async fn healthz() -> impl IntoResponse {
 }
 
 /// Plain passthrough: forward the body as is and stream the response back.
-async fn passthrough(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn passthrough(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
     let out = auth_headers(&app.cfg, &headers);
     let res = app
         .http
@@ -305,7 +311,10 @@ fn collect_image_ref_hashes(messages: &[Value]) -> HashSet<String> {
     hashes
 }
 
-fn expand_refs(messages: &[Value], media: &HashMap<String, MediaEntry>) -> Result<Vec<Value>, String> {
+fn expand_refs(
+    messages: &[Value],
+    media: &HashMap<String, MediaEntry>,
+) -> Result<Vec<Value>, String> {
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
         let mut m = m.clone();
@@ -417,7 +426,10 @@ impl AssistantAccumulator {
                         .and_then(|n| n.as_str())
                         .filter(|n| !n.is_empty())
                     {
-                        let cur = arr[idx]["function"]["name"].as_str().unwrap_or("").to_string();
+                        let cur = arr[idx]["function"]["name"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
                         arr[idx]["function"]["name"] = json!(format!("{cur}{name}"));
                     }
                     if let Some(args) = call
@@ -470,10 +482,16 @@ async fn delta(
     axum::Json(req): axum::Json<DeltaRequest>,
 ) -> Response {
     if req.canon != 0 && req.canon != 1 {
-        return json_response(StatusCode::BAD_REQUEST, json!({"error": {"code": "bad_envelope", "message": "unknown canon"}}));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": {"code": "bad_envelope", "message": "unknown canon"}}),
+        );
     }
     if req.session_id.is_empty() {
-        return json_response(StatusCode::BAD_REQUEST, json!({"error": {"code": "bad_envelope", "message": "session_id required"}}));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": {"code": "bad_envelope", "message": "session_id required"}}),
+        );
     }
 
     let session_ttl = ttl_header(&headers, "x-delta-session-ttl", app.cfg.session_ttl);
@@ -567,7 +585,12 @@ async fn delta(
                 let mut base = s.messages[..req.prefix_len].to_vec();
                 let tail = match expand_refs(&req.messages, &referenced_media) {
                     Ok(t) => t,
-                    Err(e) => return json_response(StatusCode::UNPROCESSABLE_ENTITY, json!({"error": {"code": "media_missing", "message": e}})),
+                    Err(e) => {
+                        return json_response(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            json!({"error": {"code": "media_missing", "message": e}}),
+                        )
+                    }
                 };
                 base.extend(tail);
                 full = base;
@@ -580,7 +603,12 @@ async fn delta(
                 }
                 let tail = match expand_refs(&req.messages, &referenced_media) {
                     Ok(t) => t,
-                    Err(e) => return json_response(StatusCode::UNPROCESSABLE_ENTITY, json!({"error": {"code": "media_missing", "message": e}})),
+                    Err(e) => {
+                        return json_response(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            json!({"error": {"code": "media_missing", "message": e}}),
+                        )
+                    }
                 };
                 full = tail;
                 s.in_flight = true;
@@ -591,7 +619,12 @@ async fn delta(
                 }
                 let tail = match expand_refs(&req.messages, &referenced_media) {
                     Ok(t) => t,
-                    Err(e) => return json_response(StatusCode::UNPROCESSABLE_ENTITY, json!({"error": {"code": "media_missing", "message": e}})),
+                    Err(e) => {
+                        return json_response(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            json!({"error": {"code": "media_missing", "message": e}}),
+                        )
+                    }
                 };
                 session_guard.insert(
                     req.session_id.clone(),
@@ -633,7 +666,10 @@ async fn delta(
         Err(e) => {
             release(&app, &req.session_id).await;
             guard.disarm();
-            return json_response(StatusCode::BAD_GATEWAY, json!({"error": {"message": format!("upstream: {e}"), "type": "upstream_error"}}));
+            return json_response(
+                StatusCode::BAD_GATEWAY,
+                json!({"error": {"message": format!("upstream: {e}"), "type": "upstream_error"}}),
+            );
         }
     };
     if !r.status().is_success() {
@@ -736,7 +772,10 @@ async fn delta(
                         1 => "\n",
                         _ => "",
                     };
-                    Some(format!("{sep}data: {}\n\n", serde_json::to_string(&done).unwrap()))
+                    Some(format!(
+                        "{sep}data: {}\n\n",
+                        serde_json::to_string(&done).unwrap()
+                    ))
                 } else {
                     None
                 }
@@ -786,14 +825,32 @@ fn build_router(app: Arc<App>) -> Router {
 
 #[tokio::main]
 async fn main() {
-    let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8787);
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8787);
     let upstream_url = std::env::var("UPSTREAM_URL")
         .unwrap_or_else(|_| "https://inference.compute.cheap/v1/chat/completions".to_string());
     let upstream_key = std::env::var("UPSTREAM_KEY").ok().filter(|k| !k.is_empty());
-    let max_body_mb: usize = std::env::var("MAX_BODY_MB").ok().and_then(|p| p.parse().ok()).unwrap_or(16);
-    let session_ttl = std::env::var("SESSION_TTL_SECS").ok().and_then(|p| p.parse().ok()).map(Duration::from_secs).unwrap_or(DEFAULT_SESSION_TTL);
-    let media_ttl = std::env::var("MEDIA_TTL_SECS").ok().and_then(|p| p.parse().ok()).map(Duration::from_secs).unwrap_or(DEFAULT_MEDIA_TTL);
-    let media_cap_bytes = std::env::var("MEDIA_CAP_MB").ok().and_then(|p| p.parse::<usize>().ok()).map(|m| m * 1024 * 1024).unwrap_or(DEFAULT_MEDIA_CAP_BYTES);
+    let max_body_mb: usize = std::env::var("MAX_BODY_MB")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(16);
+    let session_ttl = std::env::var("SESSION_TTL_SECS")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_SESSION_TTL);
+    let media_ttl = std::env::var("MEDIA_TTL_SECS")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_MEDIA_TTL);
+    let media_cap_bytes = std::env::var("MEDIA_CAP_MB")
+        .ok()
+        .and_then(|p| p.parse::<usize>().ok())
+        .map(|m| m * 1024 * 1024)
+        .unwrap_or(DEFAULT_MEDIA_CAP_BYTES);
 
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -801,7 +858,14 @@ async fn main() {
         .expect("http client");
 
     let app = Arc::new(App {
-        cfg: Config { upstream_url, upstream_key, max_body_mb, session_ttl, media_ttl, media_cap_bytes },
+        cfg: Config {
+            upstream_url,
+            upstream_key,
+            max_body_mb,
+            session_ttl,
+            media_ttl,
+            media_cap_bytes,
+        },
         http,
         sessions: Mutex::new(HashMap::new()),
         media: Mutex::new(HashMap::new()),
@@ -848,9 +912,7 @@ mod tests {
         format!("http://{addr}")
     }
 
-    async fn spawn_scripted_upstream(
-        responses: Vec<String>,
-    ) -> (String, Arc<Mutex<Vec<Value>>>) {
+    async fn spawn_scripted_upstream(responses: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
         let recorded: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let rec_clone = recorded.clone();
         let idx = Arc::new(AtomicUsize::new(0));
@@ -915,7 +977,9 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
         let expected_sha = sha256_hex(raw);
         assert_eq!(expected_sha.len(), 64);
-        assert!(expected_sha.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert!(expected_sha
+            .chars()
+            .all(|c| matches!(c, '0'..='9' | 'a'..='f')));
 
         let m_png = json!({
             "role": "user",
@@ -975,7 +1039,10 @@ mod tests {
         })];
         let expanded = expand_refs(&msgs, &media).unwrap();
         let parts = expanded[0]["content"].as_array().unwrap();
-        assert_eq!(parts[0], json!({"type": "image_url", "image_url": {"url": data_url}}));
+        assert_eq!(
+            parts[0],
+            json!({"type": "image_url", "image_url": {"url": data_url}})
+        );
         assert_eq!(
             parts[1],
             json!({"type": "image_url", "image_url": {"url": data_url, "detail": "low"}})
@@ -987,7 +1054,10 @@ mod tests {
             "content": [{"type": "image_ref"}]
         })];
         let err = expand_refs(&missing_sha, &media).unwrap_err();
-        assert!(err.contains("image_ref without sha256"), "unexpected err: {err}");
+        assert!(
+            err.contains("image_ref without sha256"),
+            "unexpected err: {err}"
+        );
 
         // Unknown sha256.
         let unknown_sha = vec![json!({
@@ -1161,8 +1231,14 @@ mod tests {
             up2_msgs[0]["content"][1],
             json!({"type": "image_url", "image_url": {"url": expected_data_url, "detail": "high"}})
         );
-        assert_eq!(up2_msgs[1], json!({"role": "assistant", "content": "I see a cat."}));
-        assert_eq!(up2_msgs[2], json!({"role": "user", "content": "tell me more"}));
+        assert_eq!(
+            up2_msgs[1],
+            json!({"role": "assistant", "content": "I see a cat."})
+        );
+        assert_eq!(
+            up2_msgs[2],
+            json!({"role": "user", "content": "tell me more"})
+        );
     }
 
     #[tokio::test]
@@ -1217,7 +1293,10 @@ mod tests {
         assert_eq!(stored_assistant["role"], "assistant");
         assert_eq!(stored_assistant["tool_calls"][0]["id"], "call_xyz");
         assert_eq!(stored_assistant["tool_calls"][0]["type"], "function");
-        assert_eq!(stored_assistant["tool_calls"][0]["function"]["name"], "search");
+        assert_eq!(
+            stored_assistant["tool_calls"][0]["function"]["name"],
+            "search"
+        );
         assert_eq!(
             stored_assistant["tool_calls"][0]["function"]["arguments"],
             r#"{"q":"rust"}"#
@@ -1233,8 +1312,9 @@ mod tests {
             "data: [DONE]\n\n"
         )
         .to_string();
-        let sse_followup = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
-            .to_string();
+        let sse_followup =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+                .to_string();
         let sse_empty = concat!(
             "data: {\"choices\":[{\"delta\":{}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
@@ -1282,7 +1362,10 @@ mod tests {
         let _ = r2.text().await.unwrap();
 
         let reqs = recorded.lock().await;
-        assert_eq!(reqs[1]["messages"][1]["reasoning_content"], "think 1 think 2");
+        assert_eq!(
+            reqs[1]["messages"][1]["reasoning_content"],
+            "think 1 think 2"
+        );
         assert_eq!(reqs[1]["messages"][1]["content"], "final");
         drop(reqs);
 
@@ -1354,7 +1437,10 @@ mod tests {
             }
         });
 
-        let app = make_app(format!("http://{addr}/v1/chat/completions"), DEFAULT_MEDIA_CAP_BYTES);
+        let app = make_app(
+            format!("http://{addr}/v1/chat/completions"),
+            DEFAULT_MEDIA_CAP_BYTES,
+        );
         let base = spawn_proxy(app.clone()).await;
         let client = reqwest::Client::new();
 
@@ -1403,7 +1489,10 @@ mod tests {
             }
         }
         assert!(saw_err, "expected stream error from truncated upstream");
-        assert!(parse_delta_done(&collected).is_none(), "must not emit delta.done on error");
+        assert!(
+            parse_delta_done(&collected).is_none(),
+            "must not emit delta.done on error"
+        );
 
         // Give the background task a brief moment to release in_flight.
         for _ in 0..50 {
@@ -1416,7 +1505,11 @@ mod tests {
             let sessions = app.sessions.lock().await;
             let s = sessions.get("sess-err").unwrap();
             assert!(!s.in_flight, "in_flight must be cleared after stream error");
-            assert_eq!(s.messages.len(), 2, "partial assistant must not be committed");
+            assert_eq!(
+                s.messages.len(),
+                2,
+                "partial assistant must not be committed"
+            );
             assert_eq!(s.prefix_hash, hash1, "prefix_hash must remain at Turn 1");
         }
 
@@ -1509,7 +1602,10 @@ mod tests {
         assert!(cleared, "in_flight must be cleared after client disconnect");
         let sessions = app.sessions.lock().await;
         let sess = sessions.get("sess-abort").unwrap();
-        assert!(sess.messages.is_empty(), "aborted turn must not commit messages");
+        assert!(
+            sess.messages.is_empty(),
+            "aborted turn must not commit messages"
+        );
         assert!(sess.prefix_hash.is_empty());
     }
 
@@ -1702,7 +1798,10 @@ mod tests {
             let m = app.media.lock().await;
             let t1 = m.get(&sha1).unwrap().last_used;
             let t2 = m.get(&sha2).unwrap().last_used;
-            assert!(t1 > old1, "img1 last_used should have been refreshed on hit");
+            assert!(
+                t1 > old1,
+                "img1 last_used should have been refreshed on hit"
+            );
             assert!(t1 > t2, "refreshed img1 should now be newer than img2");
         }
 
@@ -1726,8 +1825,14 @@ mod tests {
         let _ = r2.text().await.unwrap();
 
         let m = app.media.lock().await;
-        assert!(m.contains_key(&sha1), "recently-hit img1 must survive LRU eviction");
-        assert!(!m.contains_key(&sha2), "older untouched img2 must be evicted");
+        assert!(
+            m.contains_key(&sha1),
+            "recently-hit img1 must survive LRU eviction"
+        );
+        assert!(
+            !m.contains_key(&sha2),
+            "older untouched img2 must be evicted"
+        );
         assert!(m.contains_key(&sha3), "newly uploaded img3 must be cached");
     }
 
@@ -1871,7 +1976,12 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(
-            app.sessions.lock().await.get("sess-stall").unwrap().in_flight,
+            app.sessions
+                .lock()
+                .await
+                .get("sess-stall")
+                .unwrap()
+                .in_flight,
             "in_flight should be true while upstream is stalled"
         );
 
@@ -1897,7 +2007,10 @@ mod tests {
         {
             let sessions = app.sessions.lock().await;
             let sess = sessions.get("sess-stall").unwrap();
-            assert!(sess.messages.is_empty(), "stalled aborted turn must not commit messages");
+            assert!(
+                sess.messages.is_empty(),
+                "stalled aborted turn must not commit messages"
+            );
             assert!(sess.prefix_hash.is_empty());
         }
 
