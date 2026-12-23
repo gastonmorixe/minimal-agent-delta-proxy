@@ -2,6 +2,41 @@
 
 Notable changes to `delta-proxy`. Versions follow semver.
 
+## 0.2.0 - 2026-12-23
+
+### Added
+
+- Hybrid cache: with `"cache": {"layers": ["ram", "disk"]}` or `CACHE_LAYERS=ram,disk`, sessions and images are also on disk and survive a restart. It is on only when the settings select it, also on a new install.
+- The disk layer stores plaintext: prompts, replies, tool calls and images. It does not store keys or `Authorization` values. Files have mode `0600`. They stay until `session_ttl_secs` or `media_ttl_secs` after the last use (24 h by default), and a running proxy deletes them within about two minutes after that. While the proxy is stopped, nothing expires.
+- Limits: `cache.ram.max_mib` (2048), `cache.disk.max_mib` (5120) and `cache.disk.min_free_mib` (1024). Each has an environment variable.
+- `delta-proxy cache status`, `cache purge` (one tenant) and `cache reset` (all tenants), for a stopped proxy.
+- `delta.done` has `cache_durable`: `true` means that the session and its images survive a proxy crash or restart.
+- `GET /readyz`.
+- The monitor shows the version and commit of the running server, and `restart_safe` with a reason. `disk=opening` means that the store is not open yet. It tells you when the monitor itself is a different build.
+
+### Changed
+
+- A cache fault never fails a turn. A full, slow, damaged or absent disk costs at most one full resend, and the proxy tries the disk again by itself.
+- 409 `turn_in_flight` is removed. A second request for a busy session waits up to 10 s. Then the proxy serves it from the last committed turn and does not store the result.
+- Each image is stored one time per tenant, not one time in each session that uses it.
+- The prefix hash covers all fields of an image part, also the media type and `detail`. Before, it covered only the image bytes. An `image_ref` can carry `media_type`.
+- A delta envelope with a field of a wrong type gets 400 `bad_envelope` (before: 422). The proxy does not check the content type of a delta request any more (before: 415).
+- SIGTERM and SIGINT: the proxy refuses new requests, waits up to 120 s for active turns, then up to 15 s to save. The service files allow 150 s.
+- `deploy.sh` waits for the old process. If the build, the start or the health check fails, it restores the previous binary and service file.
+- `media_cap_mb` (`MEDIA_CAP_MB`) has no effect. `cache.ram.max_mib` limits all sessions and images in RAM.
+
+### Fixed
+
+- Numbers in stored messages keep their exact value when the proxy sends them again.
+- After a complete reply, a transport error or an error event from the upstream does not fail the turn.
+
+### Upgrade notes
+
+- No `cache.layers` in the config means RAM only, as before. To use the disk layer, add the key and restart. Read "Cache privacy and upgrades" in the README first.
+- Each client does one full resend after the upgrade restart, because v0.1.2 has its sessions only in RAM.
+- Update an older service file, so that a stop has 150 s. `deploy.sh` does this.
+- To go back to v0.1.2: it ignores the disk store and does not delete it. If the plaintext must go, stop the proxy and run `delta-proxy cache reset --confirm` with the 0.2.0 binary first. Then install v0.1.2. Each client does one full resend.
+
 ## 0.1.2 - 2026-12-23
 
 ### Fixed
