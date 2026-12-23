@@ -100,6 +100,9 @@ impl Monitor {
             ended: false,
         }
     }
+    pub fn turns(&self) -> usize {
+        self.data.lock().unwrap().active.len()
+    }
     fn report(&self, cache: &str) -> String {
         let d = self.data.lock().unwrap();
         let saved = if d.full == 0 {
@@ -107,7 +110,9 @@ impl Monitor {
         } else {
             format!("{:.1}%", 100.0 * (1.0 - d.input as f64 / d.full as f64))
         };
-        let mut text=format!("Up {}s   Requests {}   In flight {}   Errors {}\nDelta {} B   Rebuilt {} B   Saved {}\n{}\nREQUESTS\n     ID  ROUTE   STATUS         MS     INPUT B       FULL B\n",self.start.elapsed().as_secs(),d.count,d.active.len(),d.errors,d.input,d.full,saved,cache.trim_end());
+        let (safe, cache) = cache.split_once('\n').unwrap_or((cache, ""));
+        let build = crate::version::BUILD.short();
+        let mut text=format!("delta-proxy {build}   {safe}\nUp {}s   Requests {}   In flight {}   Errors {}\nDelta {} B   Rebuilt {} B   Saved {}\n{}\nREQUESTS\n     ID  ROUTE   STATUS         MS     INPUT B       FULL B\n",self.start.elapsed().as_secs(),d.count,d.active.len(),d.errors,d.input,d.full,saved,cache.trim_end());
         for row in d.active.values().rev().take(64) {
             text.push_str(&row.line("LIVE"));
             text.push('\n')
@@ -231,7 +236,7 @@ pub fn start(app: Arc<crate::App>) -> io::Result<()> {
     std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
-            let cache = crate::cache_report(&app).await;
+            let cache = app.cache.report(app.monitor.turns());
             let report = app.monitor.report(&cache);
             let _ =
                 tokio::time::timeout(Duration::from_secs(1), socket.write_all(report.as_bytes()))
@@ -239,6 +244,19 @@ pub fn start(app: Arc<crate::App>) -> io::Result<()> {
         }
     });
     Ok(())
+}
+/// Compare the build in a report with `own`, the build of this monitor.
+fn check_build(report: &str, own: &str) -> String {
+    let server = report
+        .strip_prefix("delta-proxy ")
+        .and_then(|r| r.split_once("   "));
+    match server {
+        None => format!("server version unknown\n{report}"),
+        Some((build, _)) if build == own => report.into(),
+        Some((build, rest)) => {
+            format!("delta-proxy {build}   monitor {own}: reopen it   {rest}")
+        }
+    }
 }
 pub fn command(once: bool) -> io::Result<()> {
     let file = path()?;
@@ -252,7 +270,7 @@ pub fn command(once: bool) -> io::Result<()> {
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         let mut text = String::new();
         socket.take(32768).read_to_string(&mut text)?;
-        Ok(text)
+        Ok(check_build(&text, &crate::version::BUILD.short()))
     };
     if once {
         print!("{}", fetch()?);
@@ -264,6 +282,23 @@ pub fn command(once: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn o4_shows_the_build_of_the_server() {
+        let own = crate::version::BUILD.short();
+        let report = Arc::new(Monitor::default()).report("restart_safe=yes reason=none\ndisk=ok");
+        assert!(report.starts_with(&format!("delta-proxy {own}   restart_safe=yes")));
+        assert!(report.contains("In flight 0") && report.contains("\ndisk=ok\nREQUESTS"));
+        assert_eq!(check_build(&report, &own), report);
+        let other = check_build(&report, "0.1.2 (beaa1d8)");
+        let line =
+            format!("delta-proxy {own}   monitor 0.1.2 (beaa1d8): reopen it   restart_safe=");
+        assert!(other.starts_with(&line), "{other}");
+        let old = "Up 1s   Requests 0   In flight 0   Errors 0\n";
+        assert_eq!(
+            check_build(old, &own),
+            format!("server version unknown\n{old}")
+        );
+    }
     #[test]
     fn tracks_cancellations_and_bounds_history() {
         let m = Arc::new(Monitor::default());

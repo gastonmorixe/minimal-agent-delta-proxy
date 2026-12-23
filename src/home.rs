@@ -18,12 +18,12 @@ pub const CONFIG_TEMPLATE: &str = r#"// delta-proxy config (JSONC: comments and 
   // "max_body_mb": 90,                                    // env MAX_BODY_MB
   // "session_ttl_secs": 86400,                            // env SESSION_TTL_SECS
   // "media_ttl_secs": 86400,                              // env MEDIA_TTL_SECS
-  // Disk stores plaintext prompts and media. Use ["ram"] to disable persistence.
+  // The disk layer stores plaintext prompts and media, so that a restart keeps
+  // the sessions. Use ["ram"] to store nothing on disk.
   "cache": {
-    "layers": ["ram", "disk"], // env CACHE_LAYERS=ram,disk
-    // "on_disk_error": "require_disk", "promote": true, "sweep_secs": 60,
-    // "ram": {"max_mib":2048,"idle_secs":1800,"max_sessions":10000,"max_media":50000,"high_pct":90,"low_pct":75},
-    // "disk": {"path":"cache","max_mib":5120,"idle_secs":86400,"max_sessions":50000,"max_media":200000,"high_pct":90,"low_pct":80,"min_free_mib":1024,"checkpoint_mib":64}
+    "layers": ["ram", "disk"],                            // env CACHE_LAYERS=ram,disk
+    // "ram": {"max_mib": 2048},                          // env CACHE_RAM_MAX_MIB
+    // "disk": {"path": "cache", "max_mib": 5120, "min_free_mib": 1024} // env CACHE_DISK_PATH, CACHE_DISK_MAX_MIB, CACHE_DISK_MIN_FREE_MIB
   },
   // "upstream_idle_timeout_secs": 300,                    // env UPSTREAM_IDLE_TIMEOUT_SECS (wait for the next upstream bytes)
   // "upstream_total_timeout_secs": 900,                   // env UPSTREAM_TOTAL_TIMEOUT_SECS (one upstream request, end to end)

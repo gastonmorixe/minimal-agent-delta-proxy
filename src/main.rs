@@ -54,7 +54,7 @@
 //! - `UPSTREAM_KEY`: upstream bearer key, used only when the client sends no
 //!   `Authorization` and no `X-Delta-Upstream`.
 //! - `PORT` (8787), `MAX_BODY_MB` (90), `SESSION_TTL_SECS` (86400),
-//!   `MEDIA_TTL_SECS` (86400), `MEDIA_CAP_MB` (256),
+//!   `MEDIA_TTL_SECS` (86400), `CACHE_*` (see `config.rs`),
 //!   `UPSTREAM_IDLE_TIMEOUT_SECS` (300), `UPSTREAM_TOTAL_TIMEOUT_SECS` (900),
 //!   `MAX_RESPONSE_MB` (64), `UPSTREAM_ALLOW_PRIVATE_HOSTS` (empty).
 //!
@@ -78,8 +78,9 @@ mod target_word;
 mod upstream;
 mod version;
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::io::Write;
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
@@ -90,20 +91,23 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+#[cfg(test)]
 use base64::Engine;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::future::IntoFuture;
 #[cfg(test)]
 use tokio::sync::Mutex;
 
 use crate::auth::match_proxy_key;
+use crate::cache::{History, Image, Msg, PrefixHash};
 use crate::config::Config;
 #[cfg(test)]
 use crate::config::{
-    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MEDIA_CAP_BYTES, DEFAULT_MEDIA_TTL, DEFAULT_SESSION_TTL,
+    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MEDIA_TTL, DEFAULT_SESSION_TTL,
     DEFAULT_UPSTREAM_IDLE_TIMEOUT, DEFAULT_UPSTREAM_TOTAL_TIMEOUT,
 };
 use crate::upstream::{
@@ -130,8 +134,8 @@ struct App {
 }
 
 impl App {
-    fn new(cfg: Config, lookup: Lookup) -> std::io::Result<Self> {
-        let cache = cache::Cache::open(&cfg)?;
+    fn new(cfg: Config, lookup: Lookup, open: cache::Open) -> std::io::Result<Self> {
+        let cache = cache::Cache::start(&cfg, open)?;
         Ok(Self {
             http: build_http_client(&cfg, lookup.clone(), true),
             http_private: build_http_client(&cfg, lookup, false),
@@ -152,9 +156,20 @@ impl App {
     }
 }
 
-use cache::Session;
-async fn cache_report(app: &App) -> String {
-    app.cache.report().await
+/// Write a log line from another thread: a full or closed stderr must not
+/// block or stop a turn (O4). If the queue is full, the line is lost.
+fn log(line: &str) {
+    static LOG: OnceLock<mpsc::SyncSender<String>> = OnceLock::new();
+    let tx = LOG.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<String>(256);
+        std::thread::spawn(move || {
+            for line in rx {
+                let _ = writeln!(std::io::stderr(), "delta-proxy: {line}");
+            }
+        });
+        tx
+    });
+    let _ = tx.try_send(line.into());
 }
 
 #[derive(Deserialize)]
@@ -182,6 +197,11 @@ struct DeltaRequest {
     #[serde(flatten)]
     rest: serde_json::Map<String, Value>,
 }
+impl DeltaRequest {
+    fn resumes(&self) -> bool {
+        self.prefix_len > 0 || !self.prefix_hash.is_empty()
+    }
+}
 
 #[derive(Deserialize)]
 struct MediaIn {
@@ -207,61 +227,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-/// Canonical JSON: sorted keys, no whitespace.
-fn canonical(v: &Value) -> String {
-    match v {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let parts: Vec<String> = keys
-                .iter()
-                .map(|k| {
-                    format!(
-                        "{}:{}",
-                        serde_json::to_string(k).unwrap(),
-                        canonical(&map[*k])
-                    )
-                })
-                .collect();
-            format!("{{{}}}", parts.join(","))
-        }
-        Value::Array(a) => {
-            let parts: Vec<String> = a.iter().map(canonical).collect();
-            format!("[{}]", parts.join(","))
-        }
-        other => serde_json::to_string(other).unwrap(),
-    }
-}
-
-/// Replace base64 image data with a hash so the prefix hash is stable and
-/// independent of the wire form.
-fn hashable_message(msg: &Value) -> Value {
-    let mut m = msg.clone();
-    if let Some(content) = m.get_mut("content").and_then(|c| c.as_array_mut()) {
-        for part in content.iter_mut() {
-            if part.get("type").and_then(|t| t.as_str()) == Some("image_url") {
-                if let Some(url) = part
-                    .get("image_url")
-                    .and_then(|u| u.get("url"))
-                    .and_then(|u| u.as_str())
-                {
-                    if let Some(b64) = url.split(";base64,").nth(1) {
-                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                            *part = json!({"type": "image", "sha256": sha256_hex(&raw)});
-                        }
-                    }
-                }
-            }
-        }
-    }
-    m
-}
-
-fn prefix_hash(messages: &[Value]) -> String {
-    let hashed: Vec<Value> = messages.iter().map(hashable_message).collect();
-    sha256_hex(canonical(&Value::Array(hashed)).as_bytes())
-}
-
 /// The lowest TTL a client header can ask for.
 const MIN_CLIENT_TTL_SECS: u64 = 60;
 
@@ -284,10 +249,10 @@ fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
 
 /// Map a failed upstream send to a fixed code (S07). The client never gets
 /// reqwest text or the URL: both can hold an internal address or a key in
-/// the query. The log line has the error with no URL, and no header.
+/// the query. The log line has only the code.
 fn upstream_send_error(e: reqwest::Error) -> Response {
     if is_blocked_error(&e) {
-        eprintln!("delta-proxy: upstream bad_upstream: a resolved address is blocked");
+        log("upstream bad_upstream: a resolved address is blocked");
         return error_response(StatusCode::BAD_REQUEST, "bad_upstream", BLOCKED_UPSTREAM);
     }
     let (status, code, message) = if e.is_timeout() {
@@ -305,7 +270,7 @@ fn upstream_send_error(e: reqwest::Error) -> Response {
     } else {
         (StatusCode::BAD_GATEWAY, "upstream_error", "upstream failed")
     };
-    eprintln!("delta-proxy: upstream {code}: {:?}", e.without_url());
+    log(&format!("upstream {code}"));
     error_response(status, code, message)
 }
 
@@ -313,8 +278,6 @@ fn upstream_send_error(e: reqwest::Error) -> Response {
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// The most bytes of the provider message in an `upstream_error` reply.
 const MAX_ERROR_MESSAGE_BYTES: usize = 1024;
-/// The most bytes of a non-2xx upstream body in the log line.
-const MAX_ERROR_LOG_BYTES: usize = 1024;
 /// The longest time to read a non-2xx upstream body.
 const ERROR_BODY_READ_TIME: Duration = Duration::from_secs(5);
 /// The codes that the proxy sends itself. A provider code with one of these
@@ -419,12 +382,7 @@ async fn upstream_status_error(r: reqwest::Response, secret: Option<&str>) -> Re
     let body = read_capped(r, MAX_ERROR_BODY_BYTES, ERROR_BODY_READ_TIME).await;
     let n = upstream.as_u16();
     let (code, message) = provider_error(&body, n, secret);
-    let snippet = String::from_utf8_lossy(&body[..body.len().min(MAX_ERROR_LOG_BYTES)]);
-    eprintln!(
-        "delta-proxy: upstream returned {n} ({} body bytes read): {:?}",
-        body.len(),
-        redact(&snippet, secret)
-    );
+    log(&format!("upstream returned {n}"));
     let mut resp = json_response(
         status,
         json!({"error": {
@@ -529,65 +487,111 @@ fn json_response(status: StatusCode, body: Value) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
-fn conflict(code: &str, session: Option<&Session>) -> Response {
-    conflict_len(code, session.map(|s| s.messages.len()))
-}
-
-fn conflict_len(code: &str, length: Option<usize>) -> Response {
+fn conflict(code: &str, length: Option<usize>) -> Response {
     let mut body = json!({"error": {"code": code, "type": "delta_conflict"}});
     // Never return prefix_hash: it is the only check on continue (S13).
     if let Some(len) = length {
         body["prefix_len"] = json!(len);
     }
-    (StatusCode::CONFLICT, axum::Json(body)).into_response()
+    json_response(StatusCode::CONFLICT, body)
 }
 
-fn collect_image_ref_hashes(messages: &[Value]) -> HashSet<String> {
-    let mut hashes = HashSet::new();
-    for m in messages {
-        if let Some(content) = m.get("content").and_then(|c| c.as_array()) {
-            for part in content {
-                if part.get("type").and_then(|t| t.as_str()) == Some("image_ref") {
-                    if let Some(hash) = part.get("sha256").and_then(|h| h.as_str()) {
-                        if !hash.is_empty() {
-                            hashes.insert(hash.to_ascii_lowercase());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    hashes
+fn image_refs(messages: &[Value]) -> HashSet<cache::Id> {
+    let parts = messages.iter().filter_map(|m| m.get("content")?.as_array());
+    let hash = |p: &Value| match p.get("type")?.as_str()? {
+        "image_ref" => cache::parse_id(p.get("sha256")?.as_str()?),
+        _ => None,
+    };
+    parts.flatten().filter_map(hash).collect()
 }
 
-fn expand_refs(messages: &[Value], media: &HashMap<String, String>) -> Result<Vec<Value>, String> {
-    let mut out = Vec::with_capacity(messages.len());
-    for m in messages {
-        let mut m = m.clone();
-        if let Some(content) = m.get_mut("content").and_then(|c| c.as_array_mut()) {
-            for part in content.iter_mut() {
-                if part.get("type").and_then(|t| t.as_str()) == Some("image_ref") {
-                    let hash = part
-                        .get("sha256")
-                        .and_then(|h| h.as_str())
-                        .filter(|h| !h.is_empty())
-                        .ok_or("image_ref without sha256")?;
-                    let entry = media
-                        .get(hash)
-                        .or_else(|| media.get(&hash.to_ascii_lowercase()))
-                        .ok_or_else(|| format!("media_missing: {hash}"))?;
-                    let mut img = serde_json::Map::new();
-                    img.insert("url".into(), json!(entry));
-                    if let Some(detail) = part.get("detail").and_then(|d| d.as_str()) {
-                        img.insert("detail".into(), json!(detail));
-                    }
-                    *part = json!({"type": "image_url", "image_url": Value::Object(img)});
-                }
-            }
+/// Decode and check the uploads. They are visible to this turn only, until
+/// its commit.
+fn read_uploads(media: Vec<MediaIn>) -> Result<Vec<Arc<Image>>, &'static str> {
+    let read = |m: MediaIn| {
+        let image = Image::new(m.data_b64, &m.media_type).ok_or("bad base64")?;
+        match cache::parse_id(&m.sha256) {
+            Some(id) if id == image.id => Ok(image),
+            _ => Err("media sha256 mismatch"),
         }
-        out.push(m);
+    };
+    media.into_iter().map(read).collect()
+}
+
+struct Prepared {
+    turn: cache::Turn,
+    uploads: Vec<Arc<Image>>,
+    history: History,
+    hash: PrefixHash,
+    body: cache::Body,
+}
+
+/// Check the prefix, add the new messages, and build the provider body.
+fn prepare(
+    app: &App,
+    req: DeltaRequest,
+    mut turn: cache::Turn,
+    mut uploads: Vec<Arc<Image>>,
+) -> Result<Prepared, Response> {
+    let mut history = History::new();
+    let mut hash = PrefixHash::default();
+    if req.resumes() {
+        let Some(stored) = turn.history.take() else {
+            return Err(conflict("session_unknown", None));
+        };
+        let Some(prefix) = stored.get(..req.prefix_len) else {
+            return Err(conflict("prefix_mismatch", Some(stored.len())));
+        };
+        prefix.iter().for_each(|m| hash.add(m));
+        if hash.hex() != req.prefix_hash {
+            return Err(conflict("prefix_mismatch", Some(stored.len())));
+        }
+        history.extend_from_slice(prefix);
     }
-    Ok(out)
+    for image in &mut uploads {
+        let kind = image.media_type().to_string();
+        *image = app.cache.intern(&turn, image.clone());
+        turn.media.insert(image.id, (kind, image.clone()));
+    }
+    for m in req.messages {
+        let m = Msg::new(m, &turn.media, &|i| app.cache.intern(&turn, i))
+            .map_err(|e| error_response(StatusCode::UNPROCESSABLE_ENTITY, "media_missing", &e))?;
+        hash.add(&m);
+        history.push(m);
+    }
+    let mut fields = serde_json::Map::new();
+    fields.insert("model".into(), json!(req.model.unwrap_or_default()));
+    fields.insert("messages".into(), Value::Null);
+    fields.insert("stream".into(), json!(true));
+    fields.insert("stream_options".into(), json!({"include_usage": true}));
+    fields.extend(req.rest);
+    let (mut json, mut at) = (vec![], 0);
+    cache::write_object(&mut json, &fields, |out, k, _| {
+        let messages = k == "messages";
+        if messages {
+            at = out.len();
+        }
+        messages
+    });
+    let body = cache::Body::new(&json[..at], &history, &json[at..]);
+    Ok(Prepared {
+        turn,
+        uploads,
+        history,
+        hash,
+        body,
+    })
+}
+
+/// Run CPU work of a turn outside the async threads (T1).
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Response> {
+    tokio::task::spawn_blocking(f).await.map_err(|_| {
+        log("panic in a turn");
+        let status = StatusCode::INTERNAL_SERVER_ERROR;
+        error_response(status, "internal_error", "the proxy failed")
+    })
 }
 
 #[derive(Default)]
@@ -680,10 +684,6 @@ impl AssistantAccumulator {
         }
         Ok(())
     }
-
-    fn into_message(self) -> Option<Value> {
-        self.assistant
-    }
 }
 
 /// Append `part` to a JSON string in place. A non-string becomes `part`.
@@ -737,8 +737,14 @@ async fn delta(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     axum::Extension(progress): axum::Extension<Arc<monitor::Progress>>,
-    axum::Json(req): axum::Json<DeltaRequest>,
+    body: Bytes,
 ) -> Response {
+    // A large body would block an async thread (T1).
+    let mut req: DeltaRequest = match blocking(move || serde_json::from_slice(&body)).await {
+        Ok(Ok(req)) => req,
+        Ok(Err(_)) => return error_response(StatusCode::BAD_REQUEST, "bad_envelope", "bad JSON"),
+        Err(e) => return e,
+    };
     if req.canon != 0 && req.canon != 1 {
         return json_response(
             StatusCode::BAD_REQUEST,
@@ -768,228 +774,124 @@ async fn delta(
     let session_ttl = ttl_header(&headers, "x-delta-session-ttl", app.cfg.session_ttl);
     let media_ttl = ttl_header(&headers, "x-delta-media-ttl", app.cfg.media_ttl);
 
-    // Uploads are visible to this turn only until commit.
-    let mut validated_media: Vec<(String, String)> = Vec::with_capacity(req.media.len());
-    for m in &req.media {
-        let raw = match base64::engine::general_purpose::STANDARD.decode(&m.data_b64) {
-            Ok(r) => r,
-            Err(_) => {
-                return json_response(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": {"code": "bad_envelope", "message": "bad base64"}}),
-                );
-            }
-        };
-        let actual_sha = sha256_hex(&raw);
-        if actual_sha != m.sha256.to_ascii_lowercase() {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                json!({"error": {"code": "bad_envelope", "message": "media sha256 mismatch"}}),
-            );
-        }
-        let data_url = format!("data:{};base64,{}", m.media_type, m.data_b64);
-        validated_media.push((actual_sha, data_url));
-    }
-
-    let referenced_hashes = collect_image_ref_hashes(&req.messages);
-    let resume = req.prefix_len > 0 || !req.prefix_hash.is_empty();
-    let mut turn = match app
-        .cache
-        .begin(
-            &target.tenant,
-            &req.session_id,
-            resume,
-            referenced_hashes,
-            validated_media,
-            [session_ttl, media_ttl],
-        )
-        .await
-    {
-        Ok(turn) => turn,
-        Err(cache::Error::Busy) => {
-            return match app
-                .cache
-                .committed_len(&target.tenant, &req.session_id)
-                .await
-            {
-                Ok(len) => conflict_len("turn_in_flight", Some(len)),
-                Err(e) => e.response(),
-            };
-        }
-        Err(e) => return e.response(),
+    let media = std::mem::take(&mut req.media);
+    let uploads = match blocking(move || read_uploads(media)).await {
+        Ok(Ok(uploads)) => uploads,
+        Ok(Err(e)) => return error_response(StatusCode::BAD_REQUEST, "bad_envelope", e),
+        Err(e) => return e,
     };
-    let mut full = vec![];
-    if resume {
-        let Some(mut session) = turn.session.take() else {
-            return conflict("session_unknown", None);
-        };
-        if req.prefix_len > session.messages.len()
-            || prefix_hash(&session.messages[..req.prefix_len]) != req.prefix_hash
-        {
-            return conflict("prefix_mismatch", Some(&session));
-        }
-        session.messages.truncate(req.prefix_len);
-        full = session.messages;
-    }
-    match expand_refs(&req.messages, &turn.media) {
-        Ok(tail) => full.extend(tail),
-        Err(e) => {
-            return json_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({"error":{"code":"media_missing","message":e}}),
-            )
-        }
-    }
-    if let Err(e) = app.cache.preflight(&turn, &full).await {
-        return e.response();
+    let mut refs = image_refs(&req.messages);
+    uploads.iter().for_each(|i| {
+        refs.remove(&i.id);
+    });
+    let ttl = [session_ttl, media_ttl];
+    let turn = app
+        .cache
+        .begin(&target.tenant, &req.session_id, req.resumes(), refs, ttl)
+        .await;
+    let turn_id = std::mem::take(&mut req.turn_id);
+    let app2 = app.clone();
+    let prepared = blocking(move || prepare(&app2, req, turn, uploads)).await;
+    let Prepared {
+        turn,
+        uploads,
+        mut history,
+        mut hash,
+        body,
+    } = match prepared {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) | Err(e) => return e,
+    };
+    progress.rebuilt(body.len);
+    // A full resend has about this size and must fit (P5).
+    let limit = app.cfg.max_body_mb << 20;
+    if body.len > limit / 4 * 3 {
+        log("WARNING: a session is above 75 % of max_body_mb");
     }
 
-    // 3. Build the upstream body.
-    let mut body = serde_json::Map::new();
-    body.insert("model".into(), json!(req.model.clone().unwrap_or_default()));
-    body.insert("messages".into(), json!(full));
-    body.insert("stream".into(), json!(true));
-    body.insert("stream_options".into(), json!({"include_usage": true}));
-    for (k, v) in &req.rest {
-        body.insert(k.clone(), v.clone());
-    }
-    let body_str = serde_json::to_string(&Value::Object(body)).unwrap();
-
-    // 4. Forward and stream, then commit.
     let secret = bearer_secret(&target.headers);
     let res = app
         .client_for(&target)
         .post(&target.url)
         .headers(target.headers)
-        .body({
-            progress.rebuilt(body_str.len());
-            body_str
-        })
+        .body(reqwest::Body::wrap(body))
         .send()
         .await;
     let r = match res {
         Ok(r) => r,
-        Err(e) => {
-            return upstream_send_error(e);
-        }
+        Err(e) => return upstream_send_error(e),
     };
     if !r.status().is_success() {
         drop(turn);
         return upstream_status_error(r, secret.as_deref()).await;
     }
 
-    let app2 = app.clone();
-    let turn_id = req.turn_id.clone();
-    let stream = r.bytes_stream();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-
     tokio::spawn(async move {
-        let mut turn = Some(turn);
-        let mut buf: Vec<u8> = Vec::new();
-        let mut s = stream;
-        let mut usage: Option<Value> = None;
-        let mut acc = AssistantAccumulator::default();
-        let mut stream_ok = true;
-        let mut trailing_newlines: u8 = 2;
-        let mut total_bytes: usize = 0;
-        let max_response_bytes = app2.cfg.max_response_bytes;
+        let mut stream = r.bytes_stream();
+        let mut sse = SseReader::default();
+        let mut newlines: u8 = 2;
+        let mut total = 0usize;
         loop {
-            let next_item = tokio::select! {
+            let item = tokio::select! {
                 biased;
-                _ = tx.closed() => {
-                    stream_ok = false;
-                    break;
+                _ = tx.closed() => return progress.fail(),
+                item = stream.next() => item,
+            };
+            let last = item.is_none();
+            let read = match item {
+                None => sse.end(),
+                Some(Ok(bytes)) => {
+                    total = total.saturating_add(bytes.len());
+                    // Check the caps before the bytes go to the client (S04, S10).
+                    match total > app.cfg.max_response_bytes {
+                        true => Err(("upstream_too_large", "the reply is over the size cap")),
+                        false => sse.feed(&bytes),
+                    }
                 }
-                item = s.next() => item,
+                Some(Err(e)) if e.is_timeout() => Err(("upstream_timeout", "no more bytes")),
+                Some(Err(_)) => Err(("upstream_error", "the connection failed")),
             };
-            let Some(chunk) = next_item else {
-                break;
-            };
-            let bytes = match chunk {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    stream_ok = false;
-                    let code = if e.is_timeout() {
-                        "upstream_timeout"
-                    } else {
-                        "upstream_error"
-                    };
-                    eprintln!("delta-proxy: upstream stream {code}: {:?}", e.without_url());
-                    drop(turn.take());
-                    fail_stream(&tx, trailing_newlines, code).await;
-                    break;
+            if let Err((code, why)) = read {
+                log(&format!("upstream stream {code}: {why}"));
+                if !sse.acc.complete {
+                    progress.fail();
+                    drop(turn);
+                    return fail_stream(&tx, newlines, code).await;
                 }
-            };
-            // Check the caps before the bytes go to the client (S04, S10).
-            total_bytes = total_bytes.saturating_add(bytes.len());
-            let mut bad: Option<StreamFault> = (total_bytes > max_response_bytes)
-                .then_some(("upstream_too_large", "the reply is over the size cap"));
-            if bad.is_none() {
-                let scan_from = buf.len();
-                buf.extend_from_slice(&bytes);
-                bad = scan_sse_lines(&mut buf, scan_from, &mut usage, &mut acc).err();
             }
-            if let Some((code, why)) = bad {
-                stream_ok = false;
-                eprintln!("delta-proxy: upstream stream {code}: {why}");
-                drop(turn.take());
-                fail_stream(&tx, trailing_newlines, code).await;
+            // After a complete reply a fault only ends the stream (P3).
+            let bytes = sse.take(last && read.is_ok());
+            newlines = trailing_newlines_after(newlines, &bytes);
+            if !bytes.is_empty() && tx.send(Ok(bytes)).await.is_err() {
+                return progress.fail();
+            }
+            if last || read.is_err() {
                 break;
             }
-            let next_trailing = trailing_newlines_after(trailing_newlines, &bytes);
-            if tx.send(Ok(bytes)).await.is_err() {
-                stream_ok = false;
-                break;
-            }
-            trailing_newlines = next_trailing;
         }
-        if stream_ok {
-            // The last line can have no newline.
-            let line = String::from_utf8_lossy(&buf);
-            let end = apply_sse_line(&line, &mut usage, &mut acc).and_then(|()| {
-                acc.complete
-                    .then_some(())
-                    .ok_or("the reply ended with no [DONE] and no finish_reason")
-            });
-            if let Err(why) = end {
-                stream_ok = false;
-                eprintln!("delta-proxy: upstream stream upstream_error: {why}");
-                drop(turn.take());
-                fail_stream(&tx, trailing_newlines, "upstream_error").await;
-            }
+        if tx.is_closed() {
+            return progress.fail();
         }
-
-        if !stream_ok || tx.is_closed() {
-            progress.fail();
-            return;
+        let SseReader { acc, usage, .. } = sse;
+        if let Some(a) = acc.assistant {
+            let m = Msg::new(a, &cache::Media::new(), &|i| i).expect("no image_ref in a reply");
+            hash.add(&m);
+            history.push(m);
         }
-        if let Some(a) = acc.into_message() {
-            full.push(a);
-        }
-        let hash = prefix_hash(&full);
-        let len = full.len();
-        let result = app2
-            .cache
-            .commit(turn.take().unwrap(), full, hash.clone())
-            .await;
-        match result {
-            Ok(cache_durable) => {
-                let done = DeltaDone {
-                    kind: "delta.done",
-                    turn_id,
-                    prefix_hash: hash,
-                    prefix_len: len,
-                    usage,
-                    cache_durable,
-                };
-                let line = sse_event(trailing_newlines, &serde_json::to_string(&done).unwrap());
-                let _ = tx.send(Ok(Bytes::from(line))).await;
-            }
-            Err(e) => {
-                progress.fail();
-                fail_stream(&tx, trailing_newlines, e.code()).await;
-            }
-        }
+        let len = history.len();
+        let (stored, cache_durable) = app.cache.commit(turn, history, uploads).await;
+        // With an empty prefix the client sends the full history again (P4).
+        let done = DeltaDone {
+            kind: "delta.done",
+            turn_id,
+            prefix_hash: if stored { hash.hex() } else { String::new() },
+            prefix_len: if stored { len } else { 0 },
+            usage,
+            cache_durable,
+        };
+        let line = sse_event(newlines, &serde_json::to_string(&done).unwrap());
+        let _ = tx.send(Ok(Bytes::from(line))).await;
     });
 
     let out_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
@@ -1006,31 +908,76 @@ async fn delta(
 /// Why a stream failed: the fixed error code for the client, and the log text.
 type StreamFault = (&'static str, &'static str);
 
-/// Apply each complete SSE line in `buf` and keep the rest. Only bytes from
-/// `scan_from` are new, so a long line is not scanned again on each chunk.
-/// Err: a line is over `MAX_SSE_LINE_BYTES`, or `apply_sse_line` failed.
-fn scan_sse_lines(
-    buf: &mut Vec<u8>,
-    scan_from: usize,
-    usage: &mut Option<Value>,
-    acc: &mut AssistantAccumulator,
-) -> Result<(), StreamFault> {
-    const LONG_LINE: StreamFault = ("upstream_too_large", "an SSE line is over the size cap");
-    let mut from = scan_from;
-    while let Some(rel) = buf[from..].iter().position(|b| *b == b'\n') {
-        let pos = from + rel;
-        if pos > MAX_SSE_LINE_BYTES {
-            return Err(LONG_LINE);
+/// Reads the SSE lines of a reply. After the reply is complete it holds back
+/// each event until its end, so that an error event is not forwarded (P3).
+#[derive(Default)]
+struct SseReader {
+    buf: Vec<u8>,
+    /// The bytes of `buf` that the client already has.
+    sent: usize,
+    /// The start of the current line and of the current event in `buf`.
+    line: usize,
+    event: usize,
+    usage: Option<Value>,
+    acc: AssistantAccumulator,
+}
+impl SseReader {
+    /// Err: a line is over `MAX_SSE_LINE_BYTES`, or `apply_sse_line` failed.
+    fn feed(&mut self, bytes: &[u8]) -> Result<(), StreamFault> {
+        const LONG_LINE: StreamFault = ("upstream_too_large", "an SSE line is over the size cap");
+        // Only the new bytes can hold the end of the line.
+        let mut from = self.buf.len();
+        self.buf.extend_from_slice(bytes);
+        while let Some(n) = self.buf[from..].iter().position(|b| *b == b'\n') {
+            let end = from + n;
+            if end - self.line > MAX_SSE_LINE_BYTES {
+                return Err(LONG_LINE);
+            }
+            let open = !self.acc.complete;
+            self.apply(end)?;
+            let blank = self.buf[self.line..end].trim_ascii().is_empty();
+            from = end + 1;
+            self.line = from;
+            // The line that completes the reply is good: never hold it back.
+            if blank || open && self.acc.complete {
+                self.event = from;
+            }
         }
-        let line: Vec<u8> = buf.drain(..=pos).collect();
-        let line = String::from_utf8_lossy(&line);
-        apply_sse_line(&line, usage, acc).map_err(|why| ("upstream_error", why))?;
-        from = 0;
+        match self.buf.len() - self.line > MAX_SSE_LINE_BYTES {
+            true => Err(LONG_LINE),
+            false => Ok(()),
+        }
     }
-    if buf.len() > MAX_SSE_LINE_BYTES {
-        return Err(LONG_LINE);
+    fn apply(&mut self, end: usize) -> Result<(), StreamFault> {
+        let line = String::from_utf8_lossy(&self.buf[self.line..end]);
+        apply_sse_line(&line, &mut self.usage, &mut self.acc).map_err(|why| ("upstream_error", why))
     }
-    Ok(())
+    /// The end of the upstream body. The last line can have no newline.
+    fn end(&mut self) -> Result<(), StreamFault> {
+        self.apply(self.buf.len())?;
+        match self.acc.complete {
+            true => Ok(()),
+            false => Err((
+                "upstream_error",
+                "the reply ended with no [DONE] and no finish_reason",
+            )),
+        }
+    }
+    /// The bytes to forward now.
+    fn take(&mut self, all: bool) -> Bytes {
+        let end = match self.acc.complete && !all {
+            true => self.event.max(self.sent),
+            false => self.buf.len(),
+        };
+        let out = Bytes::copy_from_slice(&self.buf[self.sent..end]);
+        self.sent = end;
+        let done = self.sent.min(self.line);
+        self.buf.drain(..done);
+        self.sent -= done;
+        self.line -= done;
+        self.event = self.event.saturating_sub(done);
+        out
+    }
 }
 
 /// The count of `\n` (0, 1 or 2) at the end of the stream after `bytes`.
@@ -1064,12 +1011,7 @@ async fn fail_stream(
     trailing_newlines: u8,
     code: &'static str,
 ) {
-    let message = if code.starts_with("cache_") {
-        "cache commit failed"
-    } else {
-        "upstream stream failed"
-    };
-    let event = json!({"error": {"code": code, "message": message}});
+    let event = json!({"error": {"code": code, "message": "upstream stream failed"}});
     let _ = tx
         .send(Ok(Bytes::from(sse_event(
             trailing_newlines,
@@ -1105,13 +1047,8 @@ fn build_router(app: Arc<App>) -> Router {
         .route("/healthz", get(healthz))
         .route(
             "/readyz",
-            get(|State(app): State<Arc<App>>| async move {
-                if app.cache.ready().await {
-                    StatusCode::OK
-                } else {
-                    StatusCode::SERVICE_UNAVAILABLE
-                }
-            }),
+            // A cache fault never stops the service (O4).
+            get(|| async { StatusCode::OK }),
         )
         .merge(protected)
         .layer(axum::extract::DefaultBodyLimit::max(max_body))
@@ -1141,7 +1078,7 @@ fn build_http_client(cfg: &Config, lookup: Lookup, guard: bool) -> reqwest::Clie
 
 /// Resolve the home dir, make its layout, and load the config. Prints each
 /// startup note. Never prints a key value.
-fn startup(env: &dyn Fn(&str) -> Option<String>) -> Result<(Config, u16), String> {
+fn startup(env: &dyn Fn(&str) -> Option<String>) -> Result<(Config, u16, std::fs::File), String> {
     let home_dir = home::resolve_home(env)?;
     eprintln!("delta-proxy home: {}", home_dir.display());
     for note in home::init_home(&home_dir)? {
@@ -1151,13 +1088,53 @@ fn startup(env: &dyn Fn(&str) -> Option<String>) -> Result<(Config, u16), String
     for note in notes {
         eprintln!("delta-proxy: {note}");
     }
+    let lock = cache::lock_home(&cfg.cache.home, Duration::from_secs(30))
+        .map_err(|e| format!("cannot lock {}: {e}", home_dir.display()))?;
     if let Some(u) = &cfg.upstream_url {
         eprintln!("delta-proxy: default upstream {u}");
     }
-    Ok((cfg, port))
+    Ok((cfg, port, lock))
 }
 
 mod offline;
+
+async fn stop_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).expect("signal handler");
+    let mut int = signal(SignalKind::interrupt()).expect("signal handler");
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
+}
+
+/// Serve until `stop`. Then refuse new turns, wait for the active turns, then
+/// for the unsaved entries, and return the last log line (O2).
+async fn serve(
+    listener: tokio::net::TcpListener,
+    app: Arc<App>,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) -> String {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let signal = async move {
+        stop.await;
+        log("stopping: no new turns");
+        let _ = tx.send(());
+    };
+    let server = axum::serve(listener, build_router(app.clone())).with_graceful_shutdown(signal);
+    let limit = async {
+        // An error means that the server ended: its own arm wins then.
+        let _ = rx.await;
+        tokio::time::sleep(Duration::from_secs(120)).await;
+    };
+    tokio::select! {
+        r = server.into_future() => r.expect("serve"),
+        _ = limit => {}
+    }
+    let turns = app.monitor.turns();
+    let (sessions, bytes) = app.cache.flush(Duration::from_secs(15)).await;
+    format!("stopped: lost active_turns={turns} unsaved_sessions={sessions} unsaved_bytes={bytes}")
+}
 
 #[tokio::main]
 async fn main() {
@@ -1186,7 +1163,7 @@ async fn main() {
     }
 
     let env = |k: &str| std::env::var(k).ok();
-    let (cfg, port) = match startup(&env) {
+    let (cfg, port, _lock) = match startup(&env) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("delta-proxy: {e}");
@@ -1194,27 +1171,30 @@ async fn main() {
         }
     };
 
-    let app = Arc::new(App::new(cfg, system_lookup()).unwrap_or_else(|_| {
-        eprintln!("delta-proxy: cache unavailable. Check storage, permissions and store identity.");
-        std::process::exit(1)
-    }));
-
-    let router = build_router(app.clone());
-
+    // The port opens before the store, so a slow disk does not delay it (O1).
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
-    if let Err(e) = monitor::start(app) {
+    let store = cache::open_store(&cfg.cache);
+    let app = Arc::new(App::new(cfg, system_lookup(), store).expect("disk thread"));
+    if let Err(e) = monitor::start(app.clone()) {
         eprintln!("delta-proxy monitor unavailable: {e}");
     }
     eprintln!("delta-proxy listening on http://{addr}");
-    axum::serve(listener, router).await.expect("serve");
+    let lost = serve(listener, app, stop_signal()).await;
+    // Directly, because the process ends before the log thread writes.
+    let _ = writeln!(std::io::stderr(), "delta-proxy: {lost}");
+    std::process::exit(0);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::ProxyKey;
+    use crate::cache::fake::Fake;
+    use crate::store::Fault;
+    use crate::store::{Key, Kind};
     use crate::upstream::tenant_id;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1223,7 +1203,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_turn_does_not_publish_upload() {
-        let app = make_app("http://127.0.0.1:1".into(), DEFAULT_MEDIA_CAP_BYTES);
+        let app = make_app("http://127.0.0.1:1".into());
         let url = format!("{}/v1/delta/chat/completions", spawn_proxy(app).await);
         let sha = sha256_hex(b"foo");
         let upload = json!({"canon":1,"session_id":"a","prefix_hash":"unknown","prefix_len":1,
@@ -1252,23 +1232,8 @@ mod tests {
         );
     }
 
-    fn make_app(upstream_url: String, media_cap_bytes: usize) -> Arc<App> {
-        make_app_with_keys(
-            upstream_url,
-            media_cap_bytes,
-            vec![ProxyKey::new("test", TEST_KEY)],
-        )
-    }
-
-    fn make_app_with_keys(
-        upstream_url: String,
-        media_cap_bytes: usize,
-        proxy_keys: Vec<ProxyKey>,
-    ) -> Arc<App> {
-        let mut cfg = test_config(upstream_url);
-        cfg.cache.ram.media_max_bytes = Some(media_cap_bytes as u64);
-        cfg.proxy_keys = proxy_keys;
-        app_from(cfg)
+    fn make_app(upstream_url: String) -> Arc<App> {
+        app_from(test_config(upstream_url))
     }
 
     /// The test config: default values and the test proxy key.
@@ -1280,10 +1245,7 @@ mod tests {
             max_body_mb: config::DEFAULT_MAX_BODY_MB,
             session_ttl: DEFAULT_SESSION_TTL,
             media_ttl: DEFAULT_MEDIA_TTL,
-            cache: config::CacheConfig {
-                layers: vec!["ram".into()],
-                ..Default::default()
-            },
+            cache: config::CacheConfig::default(),
             upstream_idle_timeout: DEFAULT_UPSTREAM_IDLE_TIMEOUT,
             upstream_total_timeout: DEFAULT_UPSTREAM_TOTAL_TIMEOUT,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
@@ -1307,7 +1269,7 @@ mod tests {
 
     /// An app with the production HTTP client for `cfg` and `fake_lookup`.
     fn app_from(cfg: Config) -> Arc<App> {
-        Arc::new(App::new(cfg, fake_lookup()).unwrap())
+        Arc::new(App::new(cfg, fake_lookup(), Box::new(|| None)).unwrap())
     }
 
     /// Read the whole proxy reply. Ok: the text. Err: the text before the
@@ -1384,7 +1346,7 @@ mod tests {
     /// Assert that the turn of `sid` committed nothing and is not in flight.
     async fn assert_no_commit(app: &App, sid: &str) {
         assert!(!app.cache.active(&tkey(app, sid)));
-        assert!(app.cache.session(tkey(app, sid)).await.is_none());
+        assert!(app.cache.messages(&tkey(app, sid)).is_none());
     }
 
     /// A client that sends the valid test proxy key on every request.
@@ -1399,18 +1361,10 @@ mod tests {
 
     /// The session or media map key of `id` for a request with no
     /// Authorization and no X-Delta-Upstream.
-    fn tkey(app: &App, id: &str) -> String {
+    fn tkey(app: &App, id: &str) -> Key {
         let url = app.cfg.upstream_url.as_deref().unwrap();
-        cache::key(&tenant_id(url, b""), "s", id)
+        cache::key(&tenant_id(url, b""), Kind::Session, id.as_bytes())
     }
-    fn mkey(app: &App, id: &str) -> String {
-        cache::key(
-            &tenant_id(app.cfg.upstream_url.as_ref().unwrap(), b""),
-            "m",
-            id,
-        )
-    }
-
     async fn spawn_proxy(app: Arc<App>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1477,101 +1431,6 @@ mod tests {
     }
 
     #[test]
-    fn test_canonical_and_prefix_hash() {
-        let a = json!({"b": 1, "a": {"d": true, "c": [3, 2, 1]}});
-        let b = json!({"a": {"c": [3, 2, 1], "d": true}, "b": 1});
-        assert_eq!(canonical(&a), r#"{"a":{"c":[3,2,1],"d":true},"b":1}"#);
-        assert_eq!(canonical(&a), canonical(&b));
-
-        let raw = b"fake-png-bytes";
-        let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
-        let expected_sha = sha256_hex(raw);
-        assert_eq!(expected_sha.len(), 64);
-        assert!(expected_sha
-            .chars()
-            .all(|c| matches!(c, '0'..='9' | 'a'..='f')));
-
-        let m_png = json!({
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "describe"},
-                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}}
-            ]
-        });
-        let m_jpg_detail = json!({
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "describe"},
-                {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}"), "detail": "high"}}
-            ]
-        });
-        let m_norm = json!({
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "describe"},
-                {"type": "image", "sha256": expected_sha}
-            ]
-        });
-
-        let h1 = prefix_hash(&[m_png]);
-        let h2 = prefix_hash(&[m_jpg_detail]);
-        let h3 = prefix_hash(&[m_norm]);
-        assert_eq!(h1.len(), 64);
-        assert!(h1.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
-        assert_eq!(h1, h2);
-        assert_eq!(h1, h3);
-    }
-
-    #[test]
-    fn test_expand_refs() {
-        let raw = b"img-bytes";
-        let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
-        let sha = sha256_hex(raw);
-        let data_url = format!("data:image/png;base64,{b64}");
-
-        let mut media = HashMap::new();
-        media.insert(sha.clone(), data_url.clone());
-
-        // Valid ref without detail and with detail.
-        let msgs = vec![json!({
-            "role": "user",
-            "content": [
-                {"type": "image_ref", "sha256": sha},
-                {"type": "image_ref", "sha256": sha, "detail": "low"}
-            ]
-        })];
-        let expanded = expand_refs(&msgs, &media).unwrap();
-        let parts = expanded[0]["content"].as_array().unwrap();
-        assert_eq!(
-            parts[0],
-            json!({"type": "image_url", "image_url": {"url": data_url}})
-        );
-        assert_eq!(
-            parts[1],
-            json!({"type": "image_url", "image_url": {"url": data_url, "detail": "low"}})
-        );
-
-        // Missing sha256 field.
-        let missing_sha = vec![json!({
-            "role": "user",
-            "content": [{"type": "image_ref"}]
-        })];
-        let err = expand_refs(&missing_sha, &media).unwrap_err();
-        assert!(
-            err.contains("image_ref without sha256"),
-            "unexpected err: {err}"
-        );
-
-        // Unknown sha256.
-        let unknown_sha = vec![json!({
-            "role": "user",
-            "content": [{"type": "image_ref", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}]
-        })];
-        let err = expand_refs(&unknown_sha, &media).unwrap_err();
-        assert!(err.contains("media_missing"), "unexpected err: {err}");
-    }
-
-    #[test]
     fn test_assistant_accumulator_edge_cases() {
         // Keepalive + empty content + usage-only must not produce an assistant message.
         let mut acc = AssistantAccumulator::default();
@@ -1590,7 +1449,7 @@ mod tests {
         )
         .unwrap();
         assert!(usage.is_some());
-        assert!(acc.into_message().is_none());
+        assert!(acc.assistant.is_none());
 
         // Tool calls with subsequent empty id/name and chunked name/args.
         let mut acc = AssistantAccumulator::default();
@@ -1612,20 +1471,10 @@ mod tests {
             &mut acc,
         )
         .unwrap();
-        let msg = acc.into_message().unwrap();
+        let msg = acc.assistant.unwrap();
         assert_eq!(msg["tool_calls"][0]["id"], "call_1");
         assert_eq!(msg["tool_calls"][0]["function"]["name"], "read_file");
         assert_eq!(msg["tool_calls"][0]["function"]["arguments"], r#"{"a":1}"#);
-    }
-
-    #[tokio::test]
-    async fn test_in_flight_guard_clears_on_drop() {
-        let app = make_app("http://127.0.0.1:1".into(), DEFAULT_MEDIA_CAP_BYTES);
-        let sid = tkey(&app, "s1");
-        let guard = app.cache.reserve(sid.clone(), vec![]).unwrap();
-        assert!(app.cache.reserve(sid.clone(), vec![]).is_err());
-        drop(guard);
-        assert!(app.cache.reserve(sid, vec![]).is_ok());
     }
 
     #[tokio::test]
@@ -1643,7 +1492,7 @@ mod tests {
         )
         .to_string();
         let (upstream_url, recorded) = spawn_scripted_upstream(vec![sse1, sse2]).await;
-        let app = make_app(upstream_url, DEFAULT_MEDIA_CAP_BYTES);
+        let app = make_app(upstream_url);
         let base = spawn_proxy(app).await;
         let client = test_client();
 
@@ -1743,7 +1592,7 @@ mod tests {
         let sse2 = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n"
             .to_string();
         let (upstream_url, recorded) = spawn_scripted_upstream(vec![sse1, sse2]).await;
-        let app = make_app(upstream_url, DEFAULT_MEDIA_CAP_BYTES);
+        let app = make_app(upstream_url);
         let base = spawn_proxy(app).await;
         let client = test_client();
 
@@ -1816,7 +1665,7 @@ mod tests {
 
         let (upstream_url, recorded) =
             spawn_scripted_upstream(vec![sse_reasoning, sse_followup, sse_empty]).await;
-        let app = make_app(upstream_url, DEFAULT_MEDIA_CAP_BYTES);
+        let app = make_app(upstream_url);
         let base = spawn_proxy(app).await;
         let client = test_client();
 
@@ -1928,10 +1777,7 @@ mod tests {
             }
         });
 
-        let app = make_app(
-            format!("http://{addr}/v1/chat/completions"),
-            DEFAULT_MEDIA_CAP_BYTES,
-        );
+        let app = make_app(format!("http://{addr}/v1/chat/completions"));
         let base = spawn_proxy(app.clone()).await;
         let client = test_client();
 
@@ -1994,13 +1840,8 @@ mod tests {
         }
         {
             assert!(!app.cache.active(&tkey(&app, "sess-err")));
-            let s = app.cache.session(tkey(&app, "sess-err")).await.unwrap();
-            assert_eq!(
-                s.messages.len(),
-                2,
-                "partial assistant must not be committed"
-            );
-            assert_eq!(s.prefix_hash, hash1, "prefix_hash must remain at Turn 1");
+            let s = app.cache.messages(&tkey(&app, "sess-err")).unwrap();
+            assert_eq!(s.len(), 2, "partial assistant must not be committed");
         }
 
         // Turn 2 retry with Turn 1 prefix succeeds cleanly.
@@ -2053,10 +1894,7 @@ mod tests {
             axum::serve(up_listener, upstream).await.unwrap();
         });
 
-        let app = make_app(
-            format!("http://{up_addr}/v1/chat/completions"),
-            DEFAULT_MEDIA_CAP_BYTES,
-        );
+        let app = make_app(format!("http://{up_addr}/v1/chat/completions"));
         let base = spawn_proxy(app.clone()).await;
         let client = test_client();
 
@@ -2088,7 +1926,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         assert!(cleared, "in_flight must be cleared after client disconnect");
-        assert!(app.cache.session(tkey(&app, "sess-abort")).await.is_none());
+        assert!(app.cache.messages(&tkey(&app, "sess-abort")).is_none());
     }
 
     #[tokio::test]
@@ -2096,7 +1934,7 @@ mod tests {
         let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
             .to_string();
         let (upstream_url, _) = spawn_scripted_upstream(vec![sse]).await;
-        let app = make_app(upstream_url, DEFAULT_MEDIA_CAP_BYTES);
+        let app = make_app(upstream_url);
         let base = spawn_proxy(app).await;
         let client = test_client();
 
@@ -2211,121 +2049,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cache_report_expiry_and_miss() {
-        let app = make_app("http://127.0.0.1:1".into(), DEFAULT_MEDIA_CAP_BYTES);
-        app.cache.seed(mkey(&app, "old"), "old".into()).await;
-        app.cache.seed(tkey(&app, "old"), "old".into()).await;
-        app.cache
-            .advance(
-                DEFAULT_SESSION_TTL
-                    .as_secs()
-                    .max(DEFAULT_MEDIA_TTL.as_secs())
-                    + 1,
-            )
-            .await;
-        let before = cache_report(&app).await;
-        assert!(before.contains("sessions=0"));
-        assert!(before.contains("media=0"));
-        let base = spawn_proxy(app.clone()).await;
-        let response = test_client()
-            .post(format!("{base}/v1/delta/chat/completions"))
-            .json(&json!({"canon": 1, "session_id": "new", "messages": [{
-                "role": "user", "content": [{"type": "image_ref", "sha256": sha256_hex(b"missing")}]
-            }]}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        let after = cache_report(&app).await;
-        assert!(after.contains("misses=2"), "{after}");
-        assert!(after.contains("expiries=2"), "{after}");
-    }
-
-    #[tokio::test]
-    async fn test_http_media_last_used_refreshed_on_hit() {
-        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
-            .to_string();
-        let (upstream_url, _) = spawn_scripted_upstream(vec![sse.clone(), sse]).await;
-
-        let raw1 = b"image-one-payload";
-        let b64_1 = base64::engine::general_purpose::STANDARD.encode(raw1);
-        let sha1 = sha256_hex(raw1);
-        let url1 = format!("data:image/png;base64,{b64_1}");
-
-        let raw2 = b"image-two-payload";
-        let b64_2 = base64::engine::general_purpose::STANDARD.encode(raw2);
-        let sha2 = sha256_hex(raw2);
-        let url2 = format!("data:image/png;base64,{b64_2}");
-
-        let raw3 = b"image-thr-payload";
-        let b64_3 = base64::engine::general_purpose::STANDARD.encode(raw3);
-        let sha3 = sha256_hex(raw3);
-        let url3 = format!("data:image/png;base64,{b64_3}");
-
-        let cap = url1.len() + url2.len() + 2 * cache::CHARGE as usize + 780;
-        assert!(url1.len() + url2.len() + url3.len() + 3 * cache::CHARGE as usize > cap);
-        let app = make_app(upstream_url, cap);
-        app.cache.seed(mkey(&app, &sha1), url1).await;
-        app.cache.advance(60).await;
-        app.cache.seed(mkey(&app, &sha2), url2).await;
-        app.cache.advance(60).await;
-
-        let base = spawn_proxy(app.clone()).await;
-        let client = test_client();
-
-        // Hit img1 -> its last_used must be refreshed to newer than img2.
-        let r1 = client
-            .post(format!("{base}/v1/delta/chat/completions"))
-            .json(&json!({
-                "canon": 1,
-                "session_id": "sess-lru",
-                "messages": [{
-                    "role": "user",
-                    "content": [{"type": "image_ref", "sha256": sha1}]
-                }]
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r1.status(), StatusCode::OK);
-        let _ = r1.text().await.unwrap();
-
-        // Upload img3 -> LRU must evict img2 (not the recently-hit img1).
-        let r2 = client
-            .post(format!("{base}/v1/delta/chat/completions"))
-            .json(&json!({
-                "canon": 1,
-                "session_id": "sess-lru-2",
-                "media": [{
-                    "sha256": sha3,
-                    "media_type": "image/png",
-                    "data_b64": b64_3
-                }],
-                "messages": [{"role": "user", "content": "uploaded 3"}]
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r2.status(), StatusCode::OK);
-        let _ = r2.text().await.unwrap();
-
-        let report = cache_report(&app).await;
-        assert!(report.contains("media=2"), "{report}");
-        assert!(report.contains("images=2 files=0"), "{report}");
-        assert!(
-            report.contains(&format!(
-                "media_bytes={} media_cap_bytes={cap}",
-                url3.len() * 2
-            )),
-            "{report}"
-        );
-        assert!(report.contains("evictions=1"), "{report}");
-        assert!(app.cache.contains(mkey(&app, &sha1)).await);
-        assert!(!app.cache.contains(mkey(&app, &sha2)).await);
-        assert!(app.cache.contains(mkey(&app, &sha3)).await);
-    }
-
-    #[tokio::test]
     async fn test_http_delta_done_separated_when_upstream_lacks_trailing_newline() {
         // Upstream sends data: [DONE] with NO trailing newline, then a second turn with a single '\n'.
         let sse_no_nl = concat!(
@@ -2339,7 +2062,7 @@ mod tests {
         )
         .to_string();
         let (upstream_url, _) = spawn_scripted_upstream(vec![sse_no_nl, sse_one_nl]).await;
-        let app = make_app(upstream_url, DEFAULT_MEDIA_CAP_BYTES);
+        let app = make_app(upstream_url);
         let base = spawn_proxy(app).await;
         let client = test_client();
 
@@ -2443,10 +2166,7 @@ mod tests {
             axum::serve(up_listener, upstream).await.unwrap();
         });
 
-        let app = make_app(
-            format!("http://{up_addr}/v1/chat/completions"),
-            DEFAULT_MEDIA_CAP_BYTES,
-        );
+        let app = make_app(format!("http://{up_addr}/v1/chat/completions"));
         let base = spawn_proxy(app.clone()).await;
         let client = test_client();
 
@@ -2469,16 +2189,6 @@ mod tests {
             "in_flight should be true while upstream is stalled"
         );
 
-        let url = format!("{base}/v1/delta/chat/completions");
-        let overlap = client
-            .post(&url)
-            .json(&delta_body("sess-stall", "overlap"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(overlap.status(), StatusCode::CONFLICT);
-        let body: Value = overlap.json().await.unwrap();
-        assert_eq!(body["prefix_len"], 0);
         // Client drops the response stream before receiving any body bytes.
         let stream = resp.bytes_stream();
         let dropped_at = Instant::now();
@@ -2497,7 +2207,7 @@ mod tests {
             "in_flight must clear within 500ms after client disconnect during upstream stall"
         );
         {
-            assert!(app.cache.session(tkey(&app, "sess-stall")).await.is_none());
+            assert!(app.cache.messages(&tkey(&app, "sess-stall")).is_none());
         }
 
         // Subsequent request must succeed without 409 turn_in_flight.
@@ -2517,18 +2227,6 @@ mod tests {
         let done2 = parse_delta_done(&r2.text().await.unwrap()).expect("delta.done on retry");
         assert_eq!(done2["turn_id"], "t2");
         assert_eq!(done2["prefix_len"], 2);
-        let mut next = delta_body("sess-stall", "t3");
-        next["prefix_len"] = json!(2);
-        next["prefix_hash"] = done2["prefix_hash"].clone();
-        let stalled = client.post(&url).json(&next).send().await.unwrap();
-        assert_eq!(stalled.status(), StatusCode::OK);
-        let overlap = client.post(&url).json(&next).send().await.unwrap();
-        assert_eq!(overlap.status(), StatusCode::CONFLICT);
-        let body: Value = overlap.json().await.unwrap();
-        assert_eq!(body["error"]["code"], "turn_in_flight");
-        assert_eq!(body["prefix_len"], 2);
-        assert!(body.get("prefix_hash").is_none());
-        drop(stalled);
     }
 
     type Seen = Arc<Mutex<Vec<(String, HeaderMap)>>>;
@@ -2570,7 +2268,7 @@ mod tests {
     #[tokio::test]
     async fn test_http_proxy_key_required_and_healthz_open() {
         let (up, seen) = spawn_header_upstream().await;
-        let app = make_app(format!("{up}/v1/chat/completions"), DEFAULT_MEDIA_CAP_BYTES);
+        let app = make_app(format!("{up}/v1/chat/completions"));
         let base = spawn_proxy(app).await;
         let plain = reqwest::Client::new();
         for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
@@ -2621,11 +2319,9 @@ mod tests {
     #[tokio::test]
     async fn test_http_fail_closed_with_no_keys() {
         let (up, seen) = spawn_header_upstream().await;
-        let app = make_app_with_keys(
-            format!("{up}/v1/chat/completions"),
-            DEFAULT_MEDIA_CAP_BYTES,
-            vec![],
-        );
+        let mut cfg = test_config(format!("{up}/v1/chat/completions"));
+        cfg.proxy_keys = vec![];
+        let app = app_from(cfg);
         let base = spawn_proxy(app).await;
         let client = test_client();
         for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
@@ -2646,10 +2342,7 @@ mod tests {
     async fn test_http_upstream_header_base_and_full_url() {
         let (up, seen) = spawn_header_upstream().await;
         // The default upstream is dead: only X-Delta-Upstream can work.
-        let app = make_app(
-            "http://127.0.0.1:1/v1/chat/completions".into(),
-            DEFAULT_MEDIA_CAP_BYTES,
-        );
+        let app = make_app("http://127.0.0.1:1/v1/chat/completions".into());
         let base = spawn_proxy(app).await;
         let client = test_client();
 
@@ -2696,7 +2389,7 @@ mod tests {
     #[tokio::test]
     async fn test_http_forwards_authorization_and_never_x_delta() {
         let (up, seen) = spawn_header_upstream().await;
-        let app = make_app(format!("{up}/v1/chat/completions"), DEFAULT_MEDIA_CAP_BYTES);
+        let app = make_app(format!("{up}/v1/chat/completions"));
         let base = spawn_proxy(app).await;
         let client = test_client();
         for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
@@ -2725,7 +2418,7 @@ mod tests {
     #[tokio::test]
     async fn test_http_tenant_isolation_sessions_and_media() {
         let (up, _seen) = spawn_header_upstream().await;
-        let app = make_app(format!("{up}/v1/chat/completions"), DEFAULT_MEDIA_CAP_BYTES);
+        let app = make_app(format!("{up}/v1/chat/completions"));
         let base = spawn_proxy(app.clone()).await;
         let client = test_client();
         let url = format!("{base}/v1/delta/chat/completions");
@@ -2798,19 +2491,18 @@ mod tests {
         // The maps hold scoped keys only.
         let url_a = app.cfg.upstream_url.clone().unwrap();
         let ta = tenant_id(&url_a, b"Bearer A");
-        assert!(app.cache.contains(cache::key(&ta, "s", "shared-id")).await);
-        assert!(!app.cache.contains("shared-id".into()).await);
-        assert!(app.cache.contains(cache::key(&ta, "m", &sha)).await);
+        assert!(app
+            .cache
+            .contains(&cache::key(&ta, Kind::Session, b"shared-id")));
+        assert!(!app.cache.contains(&tkey(&app, "shared-id")));
+        assert!(app.cache.contains(&cache::key(&ta, Kind::Image, raw)));
     }
 
     #[tokio::test]
     async fn test_http_upstream_errors_are_fixed_codes() {
         // A dead upstream with a key in the query: the reply must hold no
         // reqwest text, no URL, no address and no query value.
-        let app = make_app(
-            "http://127.0.0.1:1/v1/chat/completions?api_key=sekrit".into(),
-            DEFAULT_MEDIA_CAP_BYTES,
-        );
+        let app = make_app("http://127.0.0.1:1/v1/chat/completions?api_key=sekrit".into());
         let base = spawn_proxy(app.clone()).await;
         let client = test_client();
         for (path, body) in [
@@ -2855,7 +2547,7 @@ mod tests {
     #[tokio::test]
     async fn test_http_ttl_header_does_not_evict_other_tenants() {
         let (up, _) = spawn_header_upstream().await;
-        let app = make_app(format!("{up}/v1/chat/completions"), DEFAULT_MEDIA_CAP_BYTES);
+        let app = make_app(format!("{up}/v1/chat/completions"));
         let base = spawn_proxy(app.clone()).await;
         let client = test_client();
         // Client B makes a session and a media entry with the default TTL.
@@ -2875,7 +2567,7 @@ mod tests {
             .unwrap();
         let _ = r.text().await.unwrap();
         // B is idle for 120 s.
-        app.cache.advance(120).await;
+        app.cache.advance(120);
         // Client A asks for a 1 s TTL. That is the TTL of A's entries only.
         let r = client
             .post(format!("{base}/v1/delta/chat/completions"))
@@ -2890,9 +2582,11 @@ mod tests {
         let _ = r.text().await.unwrap();
         let url = app.cfg.upstream_url.clone().unwrap();
         let tb = tenant_id(&url, b"Bearer B");
-        let has_b = app.cache.contains(cache::key(&tb, "s", "sess-b")).await;
+        let has_b = app
+            .cache
+            .contains(&cache::key(&tb, Kind::Session, b"sess-b"));
         assert!(has_b, "A's ttl header evicted B's session");
-        let has_media = app.cache.contains(cache::key(&tb, "m", &sha)).await;
+        let has_media = app.cache.contains(&cache::key(&tb, Kind::Image, b"img-b"));
         assert!(has_media, "A's ttl header evicted B's media");
     }
 
@@ -3017,8 +2711,8 @@ mod tests {
         .await;
         let done = parse_delta_done(&out.unwrap()).expect("delta.done");
         assert_eq!(done["prefix_len"], 2);
-        let s = app.cache.session(tkey(&app, "s-idx-ok")).await.unwrap();
-        let calls = &s.messages[1]["tool_calls"];
+        let s = app.cache.messages(&tkey(&app, "s-idx-ok")).unwrap();
+        let calls = &s[1]["tool_calls"];
         assert_eq!(calls.as_array().unwrap().len(), MAX_TOOL_CALLS);
     }
 
@@ -3064,12 +2758,8 @@ mod tests {
             ("null and empty finish_reason", open.to_string()),
             ("error, then DONE", format!("{CHUNK}{ERROR_EVENT}{done}")),
             (
-                "finish_reason, then error",
-                format!("{FINISH}{ERROR_EVENT}"),
-            ),
-            (
                 "error in a last line with no newline",
-                format!("{CHUNK}{FINISH}{}", ERROR_EVENT.trim_end()),
+                format!("{CHUNK}{}", ERROR_EVENT.trim_end()),
             ),
         ] {
             let (app, out) = turn_with_reply(sse, "s-cut", |_| {}).await;
@@ -3115,18 +2805,628 @@ mod tests {
         }
     }
 
+    /// P3: a stall after the finish_reason is a complete reply.
     #[tokio::test]
-    async fn test_http_stall_after_finish_reason_still_fails() {
+    async fn p3_stall_after_finish_reason_commits() {
         let up = spawn_slow_upstream(FINISH, FINISH, None).await;
         let mut cfg = test_config(up);
         cfg.upstream_idle_timeout = Duration::from_millis(300);
         let app = app_from(cfg);
         let base = spawn_proxy(app.clone()).await;
-        let out = delta_turn_bounded(&base, "s-fin-stall").await;
-        let text = out.expect_err("the stream must end with an error");
-        assert_eq!(sse_error_codes(&text), ["upstream_timeout"], "{text}");
-        assert!(parse_delta_done(&text).is_none());
-        assert_no_commit(&app, "s-fin-stall").await;
+        let text = delta_turn_bounded(&base, "s-fin-stall").await.unwrap();
+        assert!(sse_error_codes(&text).is_empty(), "{text}");
+        assert_eq!(parse_delta_done(&text).unwrap()["prefix_len"], 1);
+    }
+
+    /// P3: an error event after the finish_reason is not forwarded.
+    #[tokio::test]
+    async fn p3_error_event_after_finish_reason_is_dropped() {
+        let named = format!("event: error\n{ERROR_EVENT}");
+        for sse in [
+            format!("{CHUNK}{FINISH}{ERROR_EVENT}"),
+            format!("{CHUNK}{FINISH}{named}{CHUNK}"),
+            format!("{CHUNK}{FINISH}{}", ERROR_EVENT.trim_end()),
+            format!("{CHUNK}data: [DONE]\n\n{ERROR_EVENT}"),
+        ] {
+            let (_, out) = turn_with_reply(sse.clone(), "s-late", |_| {}).await;
+            let text = out.unwrap_or_else(|t| panic!("{sse}: {t}"));
+            assert!(!text.contains("error"), "{sse}: {text}");
+            assert!(text.contains("\"x\""), "{text}");
+            assert_eq!(parse_delta_done(&text).unwrap()["prefix_len"], 2);
+        }
+    }
+
+    /// P4: a reply that no layer can hold still ends with `delta.done`.
+    #[tokio::test]
+    async fn p4_nothing_stored_still_ends_the_turn() {
+        let sse = format!("{CHUNK}data: [DONE]\n\n");
+        let (app, out) = turn_with_reply(sse, "s-none", |c| c.cache.ram.max_bytes = 64).await;
+        let done = parse_delta_done(&out.unwrap()).expect("delta.done");
+        assert_eq!(done["prefix_len"], 0);
+        assert_eq!(done["prefix_hash"], "");
+        assert_eq!(done["cache_durable"], false);
+        assert_no_commit(&app, "s-none").await;
+    }
+
+    /// Replies at once, but a turn whose last message is "hold" waits for a
+    /// permit before its end.
+    async fn spawn_gated_upstream() -> (String, Arc<Mutex<Vec<Value>>>, Arc<tokio::sync::Semaphore>)
+    {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (seen2, gate2) = (seen.clone(), gate.clone());
+        let up = Router::new().fallback(move |axum::Json(body): axum::Json<Value>| {
+            let (seen, gate) = (seen2.clone(), gate2.clone());
+            async move {
+                let hold =
+                    body["messages"].as_array().unwrap().last().unwrap()["content"] == "hold";
+                seen.lock().await.push(body);
+                let head = futures_util::stream::once(async { Ok(Bytes::from(CHUNK)) });
+                let end = futures_util::stream::once(async move {
+                    if hold {
+                        gate.acquire().await.unwrap().forget();
+                    }
+                    Ok::<_, std::io::Error>(Bytes::from("data: [DONE]\n\n"))
+                });
+                Body::from_stream(head.chain(end))
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, up).await.unwrap() });
+        (format!("http://{addr}/v1/chat/completions"), seen, gate)
+    }
+
+    /// A turn on `sid` that continues `done` (or starts, with null).
+    fn turn_body(sid: &str, done: &Value, content: Value) -> Value {
+        let mut b = json!({"canon": 1, "session_id": sid, "turn_id": "t", "model": "m",
+            "messages": [{"role": "user", "content": content}]});
+        if !done.is_null() {
+            b["prefix_len"] = done["prefix_len"].clone();
+            b["prefix_hash"] = done["prefix_hash"].clone();
+        }
+        b
+    }
+
+    async fn post_turn(base: &str, body: &Value) -> reqwest::Response {
+        test_client()
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// Send a turn that must succeed, and return its `delta.done`.
+    async fn turn_ok(base: &str, body: &Value) -> Value {
+        let r = post_turn(base, body).await;
+        let status = r.status();
+        let text = read_all(r)
+            .await
+            .unwrap_or_else(|t| panic!("stream error: {t}"));
+        assert_eq!(status, StatusCode::OK, "{text}");
+        parse_delta_done(&text).unwrap_or_else(|| panic!("no delta.done: {text}"))
+    }
+
+    /// P6: a second client on a busy session gets a reply, not a conflict.
+    #[tokio::test]
+    async fn p6_two_clients_on_one_session() {
+        let (up, seen, gate) = spawn_gated_upstream().await;
+        let app = app_from(test_config(up));
+        let base = spawn_proxy(app.clone()).await;
+        let first = turn_ok(&base, &turn_body("s", &Value::Null, json!("one"))).await;
+        let long = post_turn(&base, &turn_body("s", &first, json!("hold"))).await;
+        assert_eq!(long.status(), StatusCode::OK);
+        // The wait ends, and the last committed version serves the turn.
+        let second = turn_ok(&base, &turn_body("s", &first, json!("two"))).await;
+        assert_eq!(second["prefix_len"], 0);
+        assert_eq!(second["prefix_hash"], "");
+        assert_eq!(second["cache_durable"], false);
+        let bad = json!({"prefix_len": 2, "prefix_hash": "0"});
+        let r = post_turn(&base, &turn_body("s", &bad, json!("x"))).await;
+        assert_eq!(
+            r.json::<Value>().await.unwrap()["error"]["code"],
+            "prefix_mismatch"
+        );
+        gate.add_permits(1);
+        let done = parse_delta_done(&read_all(long).await.unwrap()).unwrap();
+        assert_eq!(done["prefix_len"], 4);
+        // The long turn is the committed one.
+        let next = turn_ok(&base, &turn_body("s", &done, json!("three"))).await;
+        assert_eq!(next["prefix_len"], 6);
+        let seen = seen.lock().await;
+        assert_eq!(seen[2]["messages"][2]["content"], "two");
+        assert_eq!(seen[3]["messages"][2]["content"], "hold");
+    }
+
+    fn app_with(mut cfg: Config, fake: &Fake) -> Arc<App> {
+        cfg.cache.layers = vec!["ram".into(), "disk".into()];
+        let fake = fake.clone();
+        let open: cache::Open = Box::new(|| Some(Box::new(fake)));
+        Arc::new(App::new(cfg, fake_lookup(), open).unwrap())
+    }
+    /// A gated upstream, an app with a fake disk, and the proxy URL.
+    async fn disk_app(fake: &Fake) -> (Arc<App>, String, Arc<Mutex<Vec<Value>>>) {
+        let (up, seen, _) = spawn_gated_upstream().await;
+        let app = app_with(test_config(up), fake);
+        let base = spawn_proxy(app.clone()).await;
+        (app, base, seen)
+    }
+    /// Wait at most 8 s for a state that comes from another thread.
+    async fn until(what: &str, f: impl Fn() -> bool) {
+        for _ in 0..800 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timeout: {what}");
+    }
+    fn png(bytes: &[u8]) -> Value {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}})
+    }
+
+    /// T3: a hung store costs a turn at most 3 s, and all is saved later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t3_hung_store_with_24_sessions() {
+        let fake = Fake::default();
+        let (app, base, _) = disk_app(&fake).await;
+        turn_ok(&base, &turn_body("warm", &Value::Null, json!("x"))).await;
+        fake.set(|c| c.hang = true);
+        let turns = (0..24).map(|i| {
+            let base = base.clone();
+            async move {
+                let start = Instant::now();
+                let sid = format!("s{i}");
+                let done = turn_ok(&base, &turn_body(&sid, &Value::Null, json!([png(&[i])]))).await;
+                assert_eq!(done["prefix_len"], 2);
+                assert_eq!(done["cache_durable"], false);
+                assert!(start.elapsed() < Duration::from_millis(3500));
+                // The next turn works from RAM and does not wait again.
+                let start = Instant::now();
+                turn_ok(&base, &turn_body(&sid, &done, json!("next"))).await;
+                start.elapsed()
+            }
+        });
+        let next = futures_util::future::join_all(turns).await;
+        assert!(
+            next.iter().all(|t| *t < Duration::from_millis(1500)),
+            "{next:?}"
+        );
+        until("hung", || app.cache.report(0).contains("disk=hung")).await;
+        assert!(app
+            .cache
+            .report(0)
+            .starts_with("restart_safe=no reason=hung"));
+        let ready = reqwest::get(format!("{base}/readyz")).await.unwrap();
+        assert_eq!(ready.status(), StatusCode::OK);
+        assert_eq!(ready.text().await.unwrap(), "");
+        fake.set(|c| c.hang = false);
+        until("saved", || {
+            app.cache.report(0).starts_with("restart_safe=yes")
+        })
+        .await;
+        assert_eq!(fake.count(Kind::Session), 25);
+        assert_eq!(fake.count(Kind::Image), 24);
+    }
+
+    /// T1: many turns at the same time never give an error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t1_40_simultaneous_turns() {
+        let fake = Fake::default();
+        let (app, base, _) = disk_app(&fake).await;
+        let turns = (0..40).map(|i| {
+            let base = base.clone();
+            async move {
+                let sid = format!("s{i}");
+                let mut done = Value::Null;
+                for n in 1..=3 {
+                    done = turn_ok(&base, &turn_body(&sid, &done, json!([png(b"same")]))).await;
+                    assert_eq!(done["prefix_len"], 2 * n);
+                    assert_eq!(done["cache_durable"], true);
+                }
+            }
+        });
+        futures_util::future::join_all(turns).await;
+        assert_eq!(fake.count(Kind::Session), 40);
+        assert_eq!(fake.count(Kind::Image), 1);
+        assert!(app.cache.report(0).contains("restart_safe=yes"));
+    }
+
+    /// T2: the state that RAM wants wins over a write that ends late.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t2_late_write_of_an_old_state() {
+        for (late, replace) in [(false, false), (true, false), (false, true), (true, true)] {
+            let fake = Fake::default();
+            let (app, base, _) = disk_app(&fake).await;
+            let key = tkey(&app, "s");
+            fake.set(|c| (c.hang, c.hang_late) = (!late, late));
+            let one = turn_ok(&base, &turn_body("s", &Value::Null, json!("one"))).await;
+            assert_eq!(one["cache_durable"], false);
+            assert_eq!(fake.0.lock().unwrap().waiting, 1);
+            if replace {
+                turn_ok(&base, &turn_body("s", &one, json!("two"))).await;
+            } else {
+                app.cache.advance(DEFAULT_SESSION_TTL.as_secs() + 1);
+                assert!(!app.cache.contains(&key));
+            }
+            fake.set(|c| (c.hang, c.hang_late) = (false, false));
+            until("settled", || {
+                fake.has(&key) == replace && app.cache.settled()
+            })
+            .await;
+            app.cache.forget();
+            if replace {
+                let two = json!({"prefix_len": 4, "prefix_hash": "x"});
+                let r = post_turn(&base, &turn_body("s", &two, json!("x"))).await;
+                assert_eq!(r.json::<Value>().await.unwrap()["prefix_len"], 4);
+            } else {
+                assert!(app.cache.empty() && !fake.has(&key));
+            }
+        }
+    }
+
+    /// C1: a write that ends after its entry left RAM leaves no file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn c1_write_ends_after_the_eviction() {
+        let (up, _, _) = spawn_gated_upstream().await;
+        let mut cfg = test_config(up);
+        cfg.cache.ram.max_bytes = 1000;
+        let fake = Fake::default();
+        let app = app_with(cfg, &fake);
+        let base = spawn_proxy(app.clone()).await;
+        fake.set(|c| c.hang_late = true);
+        let a = turn_ok(&base, &turn_body("a", &Value::Null, json!("a"))).await;
+        assert_eq!(a["prefix_len"], 2);
+        app.cache.advance(1);
+        // Each session needs about 500 bytes, so "b" and "c" push "a" out.
+        for sid in ["b", "c"] {
+            turn_ok(&base, &turn_body(sid, &Value::Null, json!(sid))).await;
+            app.cache.advance(1);
+        }
+        assert!(!app.cache.contains(&tkey(&app, "a")));
+        fake.set(|c| c.hang_late = false);
+        until("settled", || app.cache.settled()).await;
+        assert!(!fake.has(&tkey(&app, "a")) && fake.has(&tkey(&app, "c")));
+        // A saved session leaves RAM only, and the disk serves it.
+        let big = turn_ok(&base, &turn_body("d", &Value::Null, json!("d".repeat(900)))).await;
+        assert_eq!(big["cache_durable"], true);
+        assert!(app.cache.messages(&tkey(&app, "c")).is_none());
+        assert_eq!(
+            turn_ok(&base, &turn_body("d", &big, json!("x"))).await["prefix_len"],
+            4
+        );
+    }
+
+    /// T4, T5: a full store reads and deletes, and saves again with space.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t4_full_store() {
+        let fake = Fake::default();
+        let (app, base, _) = disk_app(&fake).await;
+        let old = turn_ok(&base, &turn_body("old", &Value::Null, json!("x"))).await;
+        app.cache.forget();
+        fake.set(|c| (c.fault, c.free) = (Some(Fault::Full), Some(1100 << 20)));
+        let new = turn_ok(&base, &turn_body("new", &Value::Null, json!("x"))).await;
+        assert_eq!(new["prefix_len"], 2);
+        assert_eq!(new["cache_durable"], false);
+        until("full", || app.cache.report(0).contains("disk=full")).await;
+        let old = turn_ok(&base, &turn_body("old", &old, json!("y"))).await;
+        assert_eq!(old["prefix_len"], 4);
+        // Space alone is not enough: it must be more than the minimum.
+        fake.set(|c| (c.fault, c.free) = (None, Some(1100 << 20)));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(app.cache.report(0).contains("disk=full"));
+        fake.set(|c| c.free = Some(2048 << 20));
+        until("saved", || {
+            app.cache.report(0).starts_with("restart_safe=yes")
+        })
+        .await;
+        assert!(fake.has(&tkey(&app, "new")));
+    }
+
+    /// T4: a fault of one key does not stop the other keys.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t4_failing_key() {
+        let fake = Fake::default();
+        let (app, base, _) = disk_app(&fake).await;
+        let bad = tkey(&app, "bad");
+        fake.set(|c| c.bad.extend([bad]));
+        let done = turn_ok(&base, &turn_body("bad", &Value::Null, json!("x"))).await;
+        assert_eq!(
+            (&done["prefix_len"], &done["cache_durable"]),
+            (&json!(2), &json!(false))
+        );
+        let done = turn_ok(&base, &turn_body("good", &Value::Null, json!("x"))).await;
+        assert_eq!(done["cache_durable"], true);
+        assert!(app.cache.report(0).contains("disk=ok"));
+        fake.set(|c| c.bad.clear());
+        until("retry", || fake.has(&bad)).await;
+    }
+
+    /// T5: a store that comes back empty gets all that RAM holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t5_missing_store_comes_back_empty() {
+        let fake = Fake::default();
+        let (app, base, _) = disk_app(&fake).await;
+        turn_ok(&base, &turn_body("a", &Value::Null, json!([png(b"i")]))).await;
+        fake.set(|c| (c.fault, c.files) = (Some(Fault::Missing), HashMap::new()));
+        let b = turn_ok(&base, &turn_body("b", &Value::Null, json!("x"))).await;
+        assert_eq!(b["cache_durable"], false);
+        until("missing", || app.cache.report(0).contains("disk=missing")).await;
+        fake.set(|c| c.fault = None);
+        until("saved", || {
+            app.cache.report(0).starts_with("restart_safe=yes")
+        })
+        .await;
+        assert_eq!((fake.count(Kind::Session), fake.count(Kind::Image)), (2, 1));
+    }
+
+    /// S2: a lost image file is written again with the next turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn s2_lost_files() {
+        let fake = Fake::default();
+        let (app, base, _) = disk_app(&fake).await;
+        let done = turn_ok(&base, &turn_body("s", &Value::Null, json!([png(b"i")]))).await;
+        fake.set(|c| c.files.clear());
+        let done = turn_ok(&base, &turn_body("s", &done, json!("x"))).await;
+        assert_eq!(done["cache_durable"], true);
+        assert_eq!((fake.count(Kind::Session), fake.count(Kind::Image)), (1, 1));
+        // Without its image a session is a clean miss.
+        app.cache.forget();
+        fake.set(|c| c.files.retain(|k, _| k.kind == Kind::Session));
+        let r = post_turn(&base, &turn_body("s", &done, json!("x"))).await;
+        assert_eq!(
+            r.json::<Value>().await.unwrap()["error"]["code"],
+            "session_unknown"
+        );
+    }
+
+    /// T6: a panic in a disk job or in a cache job does not stop a stream.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t6_panics_during_a_stream() {
+        let fake = Fake::default();
+        let (up, _, gate) = spawn_gated_upstream().await;
+        let app = app_with(test_config(up), &fake);
+        let base = spawn_proxy(app.clone()).await;
+        let long = post_turn(&base, &turn_body("long", &Value::Null, json!("hold"))).await;
+        fake.set(|c| c.panic = true);
+        let lost = turn_ok(&base, &turn_body("a", &Value::Null, json!("x"))).await;
+        assert_eq!(
+            (&lost["prefix_len"], &lost["prefix_hash"]),
+            (&json!(0), &json!(""))
+        );
+        fake.set(|c| c.panic = false);
+        app.cache.panic_on_commit();
+        let lost = turn_ok(&base, &turn_body("b", &Value::Null, json!("x"))).await;
+        assert_eq!(lost["prefix_len"], 0);
+        gate.add_permits(1);
+        let done = parse_delta_done(&read_all(long).await.unwrap()).unwrap();
+        assert_eq!(done["prefix_len"], 2);
+        assert_eq!(done["cache_durable"], true);
+        assert!(app.cache.report(0).contains("panics=2"));
+    }
+
+    /// S2: the provider gets the same bytes before and after a reload.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn s2_same_body_after_a_reload() {
+        let raw: Arc<Mutex<Vec<Bytes>>> = Arc::default();
+        let raw2 = raw.clone();
+        let up = Router::new().fallback(move |headers: HeaderMap, body: Bytes| {
+            let raw = raw2.clone();
+            async move {
+                assert_eq!(headers["content-length"], body.len().to_string());
+                let sorted: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(sorted.to_string(), body);
+                raw.lock().await.push(body);
+                format!("{CHUNK}data: [DONE]\n\n")
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        tokio::spawn(async move { axum::serve(listener, up).await.unwrap() });
+        let sha = sha256_hex(b"abc");
+        let url = |u: &str| json!({"type": "image_url", "image_url": {"url": u}});
+        let content = json!([
+            url("data:image/png;base64,YWJj"),
+            url("data:IMAGE/x;a=\"b\\;base64,YWJj"),
+            // Not what an encoder writes: no padding, unused bits, a space.
+            url("data:image/png;base64,YWI"),
+            url("data:image/png;base64,YWJ="),
+            url("data:image/png;base64,YW Jj"),
+            url("data:image/png;base64,"),
+            url("https://example.com/a;base64,YWJj"),
+            png(&[9; 40_000]),
+            {"type": "image", "sha256": sha},
+            {"type": "text", "text": format!("{{\"image\":\"{sha}\"}} \u{e9}\u{1f600}\n")},
+            {"type": "x", "sha256": sha, "n": [0.1, 1e300, 5e-324, 0.30000000000000004, 1.0, -0.0]},
+        ]);
+        let body = turn_body("s", &Value::Null, content);
+        let fake = Fake::default();
+        let first = app_with(test_config(up_url.clone()), &fake);
+        let base = spawn_proxy(first).await;
+        let done = turn_ok(&base, &body).await;
+        let next = turn_body("s", &done, json!("next"));
+        let a = turn_ok(&base, &next).await;
+        // Put back the files of the first turn, then start another proxy.
+        turn_ok(&base, &body).await;
+        assert_eq!(fake.count(Kind::Image), 2);
+        let second = app_with(test_config(up_url), &fake);
+        let b = turn_ok(&spawn_proxy(second).await, &next).await;
+        assert_eq!(a["prefix_hash"], b["prefix_hash"]);
+        let raw = raw.lock().await;
+        assert_eq!(raw[1], raw[3]);
+        let sent: Value = serde_json::from_slice(&raw[3]).unwrap();
+        assert_eq!(sent["messages"][0], body["messages"][0]);
+    }
+
+    /// T2, P6: rewind a session, and use it from another client, in a hang.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t2_rewind_and_second_client_during_a_hung_write() {
+        let fake = Fake::default();
+        let (app, base, seen) = disk_app(&fake).await;
+        let one = turn_ok(&base, &turn_body("s", &Value::Null, json!("one"))).await;
+        fake.set(|c| c.hang = true);
+        let two = turn_ok(&base, &turn_body("s", &one, json!("two"))).await;
+        assert_eq!(two["prefix_len"], 4);
+        let (b, c) = (
+            turn_body("s", &one, json!("B")),
+            turn_body("s", &one, json!("C")),
+        );
+        let (b, c) = tokio::join!(turn_ok(&base, &b), turn_ok(&base, &c));
+        assert_eq!((&b["prefix_len"], &c["prefix_len"]), (&json!(4), &json!(4)));
+        let last = seen.lock().await.last().unwrap()["messages"][2]["content"].clone();
+        fake.set(|c| c.hang = false);
+        until("saved", || app.cache.settled()).await;
+        app.cache.forget();
+        let done = if last == "B" { b } else { c };
+        assert_eq!(
+            turn_ok(&base, &turn_body("s", &done, json!("x"))).await["prefix_len"],
+            6
+        );
+        let seen = seen.lock().await;
+        assert_eq!(seen.last().unwrap()["messages"][2]["content"], last);
+    }
+
+    /// O1: the port and RAM work before the store opens, and the files of the
+    /// old process come back. C2: with the present lifetime.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn o1_start_with_a_locked_store() {
+        let fake = Fake::default();
+        let (app, base, _) = disk_app(&fake).await;
+        let done = turn_ok(&base, &turn_body("s", &Value::Null, json!("x"))).await;
+        let key = tkey(&app, "s");
+        let mut cfg = app.cfg.clone();
+        fake.set(|c| c.fault = Some(Fault::Locked));
+        let next = app_with(cfg.clone(), &fake);
+        let base = spawn_proxy(next.clone()).await;
+        turn_ok(&base, &turn_body("ram", &Value::Null, json!("x"))).await;
+        fake.set(|c| c.fault = None);
+        until("scan", || next.cache.contains(&key)).await;
+        turn_ok(&base, &turn_body("s", &done, json!("x"))).await;
+        fake.set(|c| c.files.get_mut(&key).unwrap().0.last_use -= 100);
+        cfg.session_ttl = Duration::from_secs(90);
+        let _short = app_with(cfg, &fake);
+        until("expired", || !fake.has(&key)).await;
+    }
+
+    /// C1: the disk limit removes the least recently used session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn c1_disk_limit() {
+        let (up, _, _) = spawn_gated_upstream().await;
+        let mut cfg = test_config(up);
+        cfg.cache.disk.max_bytes = 1000;
+        let fake = Fake::default();
+        let app = app_with(cfg, &fake);
+        let base = spawn_proxy(app.clone()).await;
+        for sid in ["a", "b", "c"] {
+            let body = turn_body(sid, &Value::Null, json!("x".repeat(300)));
+            assert_eq!(turn_ok(&base, &body).await["cache_durable"], true, "{sid}");
+            app.cache.advance(1);
+        }
+        assert!(!fake.has(&tkey(&app, "a")) && fake.has(&tkey(&app, "c")));
+        // Too large for the disk, but RAM serves it.
+        let body = turn_body("big", &Value::Null, json!("x".repeat(2000)));
+        let done = turn_ok(&base, &body).await;
+        assert_eq!(
+            (&done["prefix_len"], &done["cache_durable"]),
+            (&json!(2), &json!(false))
+        );
+        assert!(app.cache.report(0).contains("disk=ok"));
+    }
+
+    /// O2: a stop waits for the active turn and for its save.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn o2_stop_during_an_active_turn() {
+        let fake = Fake::default();
+        let (up, _, gate) = spawn_gated_upstream().await;
+        let app = app_with(test_config(up), &fake);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve(listener, app.clone(), async { drop(stopped.await) }));
+        let long = post_turn(&base, &turn_body("s", &Value::Null, json!("hold"))).await;
+        stop.send(()).unwrap();
+        until("refused", || {
+            let addr = base.strip_prefix("http://").unwrap();
+            std::net::TcpStream::connect(addr).is_err()
+        })
+        .await;
+        assert!(!server.is_finished());
+        gate.add_permits(1);
+        let done = parse_delta_done(&read_all(long).await.unwrap()).unwrap();
+        assert_eq!(done["prefix_len"], 2);
+        let line = server.await.unwrap();
+        assert!(
+            line.ends_with("active_turns=0 unsaved_sessions=0 unsaved_bytes=0"),
+            "{line}"
+        );
+        assert!(fake.has(&tkey(&app, "s")));
+    }
+
+    /// O5: one turn writes the session one time, and no old image again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn o5_bytes_written_per_turn() {
+        let fake = Fake::default();
+        let (_, base, _) = disk_app(&fake).await;
+        let text = "x".repeat(200_000);
+        let content = json!([png(&[7; 100_000]), {"type": "text", "text": text}]);
+        let done = turn_ok(&base, &turn_body("s", &Value::Null, content)).await;
+        fake.set(|c| c.calls.clear());
+        turn_ok(&base, &turn_body("s", &done, json!("next"))).await;
+        let c = fake.0.lock().unwrap();
+        let count = |name| c.calls.iter().filter(|n| **n == name).count();
+        assert_eq!((count("write"), count("touch")), (1, 1), "{:?}", c.calls);
+        let session = c
+            .files
+            .iter()
+            .find(|(k, _)| k.kind == Kind::Session)
+            .unwrap();
+        assert!(session.1 .1.len() < 200_000 * 12 / 10 + 65536);
+    }
+
+    /// P1: the hash covers the type and the detail of an image, and a
+    /// reference keeps its own type.
+    #[tokio::test]
+    async fn p1_same_bytes_with_another_type_or_detail() {
+        let (up, seen, _) = spawn_gated_upstream().await;
+        let base = spawn_proxy(app_from(test_config(up))).await;
+        let sha = sha256_hex(b"abc");
+        let mut hashes = HashSet::new();
+        for (i, (kind, detail)) in [
+            ("image/png", "low"),
+            ("image/png", "high"),
+            ("image/webp", "low"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let part =
+                json!({"type": "image_ref", "sha256": sha, "media_type": kind, "detail": detail});
+            let mut b = turn_body(&format!("s{i}"), &Value::Null, json!([part]));
+            if i == 0 {
+                b["media"] =
+                    json!([{"sha256": sha, "media_type": "image/gif", "data_b64": "YWJj"}]);
+            }
+            hashes.insert(turn_ok(&base, &b).await["prefix_hash"].to_string());
+            assert_eq!(
+                seen.lock().await[i]["messages"][0]["content"][0]["image_url"],
+                json!({"url": format!("data:{kind};base64,YWJj"), "detail": detail})
+            );
+        }
+        assert_eq!(hashes.len(), 3);
+        // With no media_type: the type of the stored image.
+        let b = turn_body(
+            "s9",
+            &Value::Null,
+            json!([{"type": "image_ref", "sha256": sha}]),
+        );
+        turn_ok(&base, &b).await;
+        let url = &seen.lock().await[3]["messages"][0]["content"][0]["image_url"]["url"];
+        assert_eq!(url, "data:image/gif;base64,YWJj");
     }
 
     #[tokio::test]
@@ -3349,7 +3649,7 @@ mod tests {
     #[tokio::test]
     async fn test_http_upstream_non_2xx_is_bounded_and_keeps_the_contract() {
         let up = spawn_error_upstream().await;
-        let app = make_app(format!("{up}/v1/chat/completions"), DEFAULT_MEDIA_CAP_BYTES);
+        let app = make_app(format!("{up}/v1/chat/completions"));
         let base = spawn_proxy(app.clone()).await;
         let client = test_client();
         for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
@@ -3408,13 +3708,13 @@ mod tests {
             assert_eq!(v["error"]["code"], "upstream_error", "{path}: {v}");
             assert_eq!(v["error"]["upstream_status"], 302);
         }
-        assert!(app.cache.empty().await, "failed turns leave no state");
+        assert!(app.cache.empty(), "failed turns leave no state");
     }
 
     #[tokio::test]
     async fn test_http_delta_rejects_stream_false() {
         let (up, seen) = spawn_header_upstream().await;
-        let app = make_app(format!("{up}/v1/chat/completions"), DEFAULT_MEDIA_CAP_BYTES);
+        let app = make_app(format!("{up}/v1/chat/completions"));
         let base = spawn_proxy(app.clone()).await;
         let client = test_client();
         let mut body = delta_body("s-nostream", "t1");
@@ -3430,7 +3730,7 @@ mod tests {
         assert_eq!(v["error"]["code"], "bad_envelope");
         assert_eq!(v["error"]["message"], "stream must be true");
         assert!(seen.lock().await.is_empty(), "nothing goes upstream");
-        assert!(app.cache.empty().await);
+        assert!(app.cache.empty());
 
         // The passthrough route keeps stream:false.
         let r = client
