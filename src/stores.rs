@@ -6,7 +6,7 @@
 #![allow(dead_code)] // Until the startup and the commands use it.
 
 use crate::files::{
-    ensure, free_space, late, make_dir, names, open_private, parse_hash, private, publish, read_id,
+    ensure, free_space, late, make_dir, names, open_private, ours, parse_hash, publish, read_id,
     stat, step, sync_dir, sync_full, unlink, Dir, ID, ID_TMP, LOCK, PROBE,
 };
 use crate::store::Fault;
@@ -18,6 +18,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const MARKER: &str = "cache.stores";
+/// A damaged marker that a reset replaced. See `unknown_stores`.
+pub const BAD_MARKER: &str = "cache.stores.bad";
 /// C3: a purge or a reset fails after this time and continues later.
 pub const LIMIT: Duration = Duration::from_secs(60);
 
@@ -40,10 +42,6 @@ struct Item {
     /// Tenants with an unfinished purge. `ALL`: an unfinished reset.
     #[serde(default)]
     purge: Vec<String>,
-    /// With `delete`: all plaintext is gone and synced. Without this step, a
-    /// removed LOCK on another volume looks the same as an unmounted volume.
-    #[serde(default)]
-    cleared: bool,
 }
 
 struct Marker {
@@ -56,20 +54,33 @@ struct Marker {
 }
 
 impl Marker {
-    fn load(home: &Path, end: Instant) -> Result<Self, Fault> {
-        let mut saved = vec![];
-        match open_private(&home.join(MARKER)) {
-            Ok((mut file, _)) => file.read_to_end(&mut saved).map(|_| ())?,
+    /// `repair`: put a damaged marker aside. Else it is an error, because it
+    /// can hold deletions. Only an absent marker means that there is no store.
+    fn load(home: &Path, end: Instant, repair: bool) -> Result<Self, Fault> {
+        let (mut items, mut saved) = (vec![], vec![]);
+        let path = home.join(MARKER);
+        match open_private(&path) {
+            Ok((mut file, _)) => {
+                file.read_to_end(&mut saved)?;
+                match serde_json::from_slice(&saved) {
+                    Ok(list) => items = list,
+                    // A former bad marker can name other stores: keep it.
+                    Err(_) if repair && unknown_stores(home)?.is_none() => {
+                        step("marker.rename", || {
+                            ensure(Instant::now() < end, ErrorKind::TimedOut)?;
+                            fs::rename(&path, home.join(BAD_MARKER))
+                        })?;
+                        sync_dir("marker", home)?;
+                        saved.clear();
+                    }
+                    Err(_) => return Err(Fault::Io),
+                }
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 fs::symlink_metadata(home)?;
             }
             Err(e) => return Err(e.into()),
         }
-        let items = match saved.is_empty() {
-            true => vec![],
-            // Never start again with an empty marker: it can hold deletions.
-            false => serde_json::from_slice(&saved).map_err(|_| Fault::Io)?,
-        };
         Ok(Self {
             home: home.into(),
             items,
@@ -83,11 +94,16 @@ impl Marker {
         if bytes == self.saved || self.items.is_empty() && self.saved.is_empty() {
             return Ok(());
         }
-        late(self.end)?; // A purge that timed out must not write later.
+        // A command that timed out must not replace a newer marker later.
+        let end = self.end;
+        late(end)?;
         let to = self.home.join(MARKER);
         let tmp = self.home.join(format!("{MARKER}.tmp"));
-        let done = publish("marker", &tmp, &to, &[&bytes], None, &|| true)
-            .and_then(|_| sync_dir("marker", &self.home));
+        let done = publish("marker", &tmp, &to, &[&bytes], None, &|| {
+            Instant::now() < end
+        })
+        .and_then(|done| ensure(done.is_some(), ErrorKind::TimedOut))
+        .and_then(|()| sync_dir("marker", &self.home));
         self.saved = match done {
             Ok(()) => bytes,
             Err(_) => fs::read(&to).unwrap_or_default(),
@@ -178,65 +194,68 @@ fn make_root(path: &Path) -> io::Result<()> {
 
 /// The complete open procedure for the configured store (S5).
 pub fn connect(home: &Path, path: &Path) -> Result<Dir, Fault> {
-    let mut marker = Marker::load(home, Instant::now() + LIMIT)?;
+    let mut marker = Marker::load(home, Instant::now() + LIMIT, false)?;
     open(&mut marker, &trusted(path)?).map(|(dir, _)| dir)
 }
 
 /// Also finishes a deletion of this store. Returns the number of purged files.
 fn open(marker: &mut Marker, path: &Path) -> Result<(Dir, u64), Fault> {
-    let mut count = 0;
-    if let Some(i) = marker.find(path) {
-        if marker.items[i].state == State::Delete {
-            count += erase(marker, path, true)?;
+    let mut old = marker.find(path).map(|i| marker.items[i].clone());
+    if let Some(o) = old.as_mut().filter(|o| o.state == State::Delete) {
+        // Delete everything first, then use the store again.
+        o.state = State::Active;
+        o.purge = vec![ALL.into()];
+    }
+    let root = stat(path)?;
+    if old.is_some() {
+        // Else we cannot look into it. The checks below give the errors.
+        if root.as_ref().is_some_and(|m| m.mode() & 0o700 != 0o700) {
+            let _ = ours(path, true);
         }
     }
-    let old = marker.find(path).map(|i| marker.items[i].clone());
+    let list = names(path)?;
+    if old.is_some() {
+        let _ = ours(&path.join(LOCK), false);
+    }
     let here = on_home_volume(&marker.home, path)?;
     let moved = old.as_ref().is_some_and(|o| o.home_volume != here);
     let creating = old.as_ref().is_some_and(|o| o.state == State::Creating);
-    if moved && creating {
+    // An unmounted volume or a bare mount point. Only a store on the home
+    // volume is made again.
+    let bare = old.is_some() && list.is_empty() && (moved || !here);
+    if creating && moved || !creating && bare {
         return Err(Fault::Missing);
     }
     free_space(&File::open(existing(path)?)?)?; // Refuses a network volume.
 
-    let root = stat(path)?;
-    let bare = old.is_some() && !here && names(path)?.is_empty();
-    let not_ours = match moved || bare {
-        true => Fault::Missing,
-        false => Fault::Foreign,
+    let not_ours = if moved {
+        Fault::Missing
+    } else {
+        Fault::Foreign
     };
+    let repair = old.is_some() && !moved && list.iter().all(|n| is_ours(n));
     let mut held = None;
-    match &root {
-        // An unmounted volume. Only a store on the home volume is made again.
-        None if old.is_some() && (moved || !here) => return Err(Fault::Missing),
-        None => {}
-        Some(m) if !(m.is_dir() && private(m)) => return Err(not_ours),
-        Some(_) => {
-            let list = names(path)?;
-            // Off the home volume an empty directory can be a bare mount point.
-            let known = creating || old.is_some() && (here || !list.is_empty());
-            let repair = known && !moved && list.iter().all(|n| is_ours(n));
-            if list.iter().any(|n| n == LOCK) {
-                let (dir, valid) = Dir::lock(path, false)?;
-                if !valid && !repair {
-                    return Err(not_ours);
-                }
-                held = Some((dir, valid));
-            } else if !(repair || old.is_none() && list.is_empty()) {
-                return Err(not_ours);
-            }
+    if list.iter().any(|n| n == LOCK) {
+        let (dir, valid) = Dir::lock(path, false)?;
+        if !valid && !repair {
+            return Err(not_ours);
         }
+        held = Some((dir, valid));
+    } else if !(repair || old.is_none() && list.is_empty()) {
+        return Err(not_ours);
     }
-    let found = match held {
-        Some(_) => read_id(path)?,
-        None => None,
-    };
-    let intact = matches!(held, Some((_, true)))
-        && matches!(&old, Some(o) if o.state == State::Active && found.as_ref() == Some(&o.id));
+    // It is ours from here on.
+    ours(path, true)?;
+    ours(&path.join(LOCK), false)?;
+    let found = read_id(path)?;
+    let same = matches!(&old, Some(o) if found.as_ref() == Some(&o.id));
+    let intact = same && !creating && matches!(held, Some((_, true)));
     let pending = old.as_ref().is_some_and(|o| !o.purge.is_empty());
-    if pending && !(intact || creating || marker.command || names(path)?.is_empty()) {
+    let sure = intact || list.is_empty() || creating && (same || found.is_none());
+    if pending && !sure && !marker.command {
         return Err(Fault::Missing); // C3: no automatic deletion with another ID.
     }
+    let fresh = old.is_none() || creating && here;
     let (dir, i) = match (old, held) {
         (Some(o), Some((mut dir, _))) if intact => {
             dir.id = o.id.clone();
@@ -245,7 +264,7 @@ fn open(marker: &mut Marker, path: &Path) -> Result<(Dir, u64), Fault> {
         (old, held) => {
             // Keep the ID to finish `creating` or to make a lost LOCK or ID
             // again. A lost directory or another ID means another store.
-            let keep = creating || root.is_some() && found.is_none() && !moved;
+            let keep = creating || root.is_some() && !moved && (same || found.is_none());
             let mut item = match old {
                 Some(o) if keep => o,
                 old => Item {
@@ -254,14 +273,20 @@ fn open(marker: &mut Marker, path: &Path) -> Result<(Dir, u64), Fault> {
                     home_volume: here,
                     state: State::Creating,
                     purge: old.map(|o| o.purge).unwrap_or_default(),
-                    cleared: false,
                 },
             };
             item.state = State::Creating;
             let id = item.id.clone();
             let i = marker.put(item);
             marker.save()?;
-            make_root(path)?;
+            let made = make_root(path);
+            if made.is_err() && fresh && stat(path)?.is_none() {
+                // The path can be on a volume that is not mounted yet. Then
+                // the home-volume flag is wrong, so forget the store again.
+                marker.items.remove(i);
+                marker.save()?;
+            }
+            made?;
             let (mut dir, valid) = match held {
                 Some(held) => held,
                 None => Dir::lock(path, true)?,
@@ -275,12 +300,18 @@ fn open(marker: &mut Marker, path: &Path) -> Result<(Dir, u64), Fault> {
             (dir, i)
         }
     };
+    let mut count = 0;
+    let mut result = Ok(()); // One purge that fails does not stop the others.
     let tenants = marker.items[i].purge.clone();
     for tenant in &tenants {
         let one = parse_hash(tenant);
         ensure(one.is_some() || tenant == ALL, ErrorKind::Other)?;
-        count += dir.clear(one.as_ref(), marker.end)?;
+        match dir.clear(one.as_ref(), marker.end) {
+            Ok(n) => count += n,
+            Err(e) => result = result.and(Err(e)),
+        }
     }
+    result?;
     if !tenants.is_empty() {
         sync_full(path)?;
         late(marker.end)?;
@@ -290,49 +321,29 @@ fn open(marker: &mut Marker, path: &Path) -> Result<(Dir, u64), Fault> {
     Ok((dir, count))
 }
 
-/// Finish the state `delete`. `keep`: the configuration uses the path again,
-/// so go on with `creating`.
-fn erase(marker: &mut Marker, path: &Path, keep: bool) -> Result<u64, Fault> {
+/// Finish the state `delete`: a reset, then forget the store.
+fn erase(marker: &mut Marker, path: &Path) -> Result<u64, Fault> {
     let i = marker.find(path).ok_or(Fault::Missing)?;
-    let item = marker.items[i].clone();
+    trusted(path)?;
+    let home = marker.items[i].home_volume && on_home_volume(&marker.home, path)?;
     let mut count = 0;
-    if !item.cleared {
-        trusted(path)?;
-        let home = item.home_volume && on_home_volume(&marker.home, path)?;
-        let list = names(path)?;
-        if list.iter().any(|n| n == LOCK) {
-            let (mut dir, valid) = Dir::lock(path, false)?;
-            if !valid {
-                return Err(Fault::Foreign);
-            }
-            if read_id(path)?.as_ref() != Some(&item.id) {
-                return Err(Fault::Missing);
-            }
-            dir.id = item.id.clone();
-            count = dir.clear(None, marker.end)?;
-            sync_full(path)?;
-        } else if home && !list.iter().any(|n| is_ours(n)) {
-            sync_full(existing(path)?)?; // Gone from the home volume: deleted.
-        } else {
-            return Err(Fault::Missing);
-        }
+    if home && names(path).is_ok_and(|l| !l.iter().any(|n| is_ours(n))) {
+        sync_full(existing(path)?)?; // Gone from the home volume: deleted.
         late(marker.end)?;
+    } else {
+        let opened = open(marker, path);
+        if let Some(i) = marker.find(path) {
+            marker.items[i].state = State::Delete;
+        }
+        if opened.is_err() {
+            let _ = marker.save(); // `open` can leave another state there.
+        }
+        count = opened?.1;
     }
-    if keep {
-        marker.items[i] = Item {
-            id: new_id()?,
-            state: State::Creating,
-            purge: vec![],
-            cleared: false,
-            ..item
-        };
-        return marker.save().map(|()| count);
-    }
-    marker.items[i].cleared = true;
+    let id = marker.find(path).map(|i| marker.items.remove(i).id);
     marker.save()?;
-    remove_root(path, &item.id)?;
-    marker.items.remove(i);
-    marker.save().map(|()| count)
+    // No plaintext is left. A crash here leaves only LOCK and ID.
+    remove_root(path, &id.unwrap_or_default()).map(|()| count)
 }
 
 /// The store holds no plaintext now. LOCK goes last.
@@ -362,7 +373,10 @@ fn retire(marker: &mut Marker, configured: Option<&Path>) -> Result<(), Fault> {
             continue;
         }
         if item.state == State::Creating {
-            // The ID on the disk can be older than the marker. Finish it first.
+            // Finish it first. The purge stops it at another ID on the disk.
+            if let Some(i) = marker.find(&item.path) {
+                marker.items[i].purge = vec![ALL.into()];
+            }
             let ours = names(&item.path).map_or(true, |l| l.iter().any(|n| is_ours(n)));
             match open(marker, &item.path) {
                 Ok(_) => {}
@@ -390,7 +404,7 @@ fn finish(marker: &mut Marker, configured: Option<&Path>) -> Result<u64, Fault> 
     let (mut count, mut result) = (0, Ok(()));
     for item in marker.items.clone() {
         if item.state == State::Delete && Some(item.path.as_path()) != configured {
-            match erase(marker, &item.path, false) {
+            match erase(marker, &item.path) {
                 Ok(n) => count += n,
                 Err(e) => result = result.and(Err(e)),
             }
@@ -407,17 +421,26 @@ fn resolve(configured: Option<&Path>) -> Result<Option<PathBuf>, Fault> {
 /// thread. An error means that at least one deletion is still pending.
 pub fn continue_deletions(home: &Path, configured: Option<&Path>) -> Result<u64, Fault> {
     let configured = resolve(configured)?;
-    let mut marker = Marker::load(home, Instant::now() + LIMIT)?;
+    let mut marker = Marker::load(home, Instant::now() + LIMIT, false)?;
     finish(&mut marker, configured.as_deref())
 }
 
 /// Delete each store that the configuration does not use. `None`: disk is off.
 pub fn delete_unused(home: &Path, configured: Option<&Path>) -> Result<u64, Fault> {
     let configured = resolve(configured)?;
-    let mut marker = Marker::load(home, Instant::now() + LIMIT)?;
+    let mut marker = Marker::load(home, Instant::now() + LIMIT, false)?;
     let retired = retire(&mut marker, configured.as_deref());
     let count = finish(&mut marker, configured.as_deref())?;
     retired.map(|()| count)
+}
+
+/// The damaged marker that a reset put aside. It can name stores that this
+/// home does not know any more. While it exists, `purge` and `reset` do their
+/// work in the known stores, but return `Io`. The user must check the paths
+/// in it, delete those stores by hand, and then remove this file.
+pub fn unknown_stores(home: &Path) -> io::Result<Option<PathBuf>> {
+    let path = home.join(BAD_MARKER);
+    Ok(stat(&path)?.map(|_| path))
 }
 
 /// Delete all files of one tenant, in each store of this home. The store must
@@ -425,7 +448,8 @@ pub fn delete_unused(home: &Path, configured: Option<&Path>) -> Result<u64, Faul
 pub fn purge(home: &Path, configured: Option<&Path>, tenant: &[u8; 32]) -> Result<u64, Fault> {
     command(home, configured, Some(*tenant), LIMIT)
 }
-/// Delete all files in each store of this home. The store must be closed.
+/// Delete all files in each store of this home. The store must be closed. Also
+/// repairs a damaged marker, but see `unknown_stores`.
 pub fn reset(home: &Path, configured: Option<&Path>) -> Result<u64, Fault> {
     command(home, configured, None, LIMIT)
 }
@@ -454,7 +478,7 @@ fn delete_all(
     tenant: Option<[u8; 32]>,
     end: Instant,
 ) -> Result<u64, Fault> {
-    let mut marker = Marker::load(home, end)?;
+    let mut marker = Marker::load(home, end, tenant.is_none())?;
     marker.command = true;
     let mut opened = Ok(());
     if let Some(path) = configured {
@@ -476,10 +500,6 @@ fn delete_all(
         if !item.purge.contains(&what) {
             item.purge.push(what);
         }
-        // `delete` stops at a lost LOCK or ID. A reset by the user repairs it.
-        if tenant.is_none() && item.state == State::Delete && !item.cleared {
-            item.state = State::Active;
-        }
     }
     let retired = retire(&mut marker, configured);
     let others = finish(&mut marker, configured);
@@ -489,5 +509,7 @@ fn delete_all(
     }
     opened.and(retired)?;
     late(end)?;
-    Ok(count + others?)
+    count += others?;
+    ensure(unknown_stores(home)?.is_none(), ErrorKind::Other)?;
+    Ok(count)
 }

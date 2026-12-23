@@ -194,6 +194,46 @@ fn child() {
         "purge" => vec![stores::purge(&home, Some(&path), &[1; 32])],
         "reset" => vec![stores::reset(&home, Some(&path))],
         "unused" => vec![stores::delete_unused(&home, None)],
+        // `data.unlink` fails, so the temporary file of the second write stays.
+        "used-tmp" => {
+            write(&a()).unwrap();
+            let before = files.space().unwrap().used;
+            let calls = AtomicU32::new(0);
+            let wanted = || calls.fetch_add(1, Ordering::SeqCst) == 0;
+            files.write(&a(), times(), NEW, &wanted).unwrap();
+            vec![Ok(files.space().unwrap().used - before)]
+        }
+        #[cfg(debug_assertions)]
+        "syncs" => {
+            files.probe().unwrap();
+            let mut out = vec![];
+            let mut count = |run: &mut dyn FnMut()| {
+                let now = || [0, 1].map(|i| files::SYNCS[i].load(Ordering::SeqCst));
+                let old = now();
+                run();
+                let new = now();
+                out.extend([0, 1].map(|i| Ok(u64::from(new[i] - old[i]))));
+            };
+            count(&mut || save(&mut files, &a(), OLD));
+            count(&mut || save(&mut files, &a(), NEW));
+            drop(files);
+            count(&mut || assert_eq!(stores::purge(&home, Some(&path), &[1; 32]), Ok(1)));
+            out
+        }
+        "late-marker" => {
+            let limit = Duration::from_millis(300);
+            let first = stores::command(&home, Some(&path), Some([1; 32]), limit);
+            std::env::remove_var("DELTA_PROXY_FAULT");
+            let second = stores::purge(&home, Some(&path), &[2; 32]);
+            let marker = || fs::read_to_string(home.join(stores::MARKER)).unwrap();
+            let before = marker();
+            assert!(before.contains(&hex::encode([2; 32])));
+            assert!(base.join("gate.reached").exists());
+            File::create(base.join("gate")).unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+            assert_eq!(before, marker());
+            vec![first, second]
+        }
         _ => panic!("{op}"),
     };
     fs::write(base.join("result"), format!("{results:?}")).unwrap();
@@ -207,7 +247,7 @@ fn each_point(
     check: &dyn Fn(&Temp, Option<String>, &str),
 ) -> BTreeSet<String> {
     let steps = "data.mkdir data.write data.sync data.rename data.dirsync data.unlink data.rmdir \
-        marker.write marker.sync marker.rename marker.dirsync marker.unlink \
+        marker.write marker.sync marker.rename marker.dirsync marker.unlink data.look \
         id.write id.sync id.rename id.dirsync id.unlink lock.create lock.write lock.unlink \
         root.mkdir root.rmdir root.dirsync probe.write probe.sync probe.unlink \
         purge.dirsync purge.fullsync";
@@ -306,7 +346,7 @@ fn bad_files_are_misses_and_are_deleted() {
             "future",
             true,
             Box::new(|p| {
-                let time = SystemTime::now() + Duration::from_secs(400);
+                let time = SystemTime::now() + Duration::from_secs(310);
                 let f = OpenOptions::new().write(true).open(p).unwrap();
                 f.set_modified(time).unwrap();
             }),
@@ -338,10 +378,17 @@ fn bad_files_are_misses_and_are_deleted() {
 fn permission_error_deletes_nothing_but_expiry_works() {
     let t = Temp::filled();
     let mut files = t.open();
-    fs::set_permissions(t.file(&a()), Permissions::from_mode(0o000)).unwrap();
+    // A second link is refused. The time is in the future.
+    let other = t.base.join("link");
+    fs::hard_link(t.file(&a()), &other).unwrap();
+    let file = OpenOptions::new().write(true).open(&other).unwrap();
+    let future = SystemTime::now() + Duration::from_secs(9000);
+    file.set_modified(future).unwrap();
     assert_eq!(files.read(&a()), Err(Fault::Io));
     assert_eq!(files.touch(&a(), now()), Err(Fault::Io));
-    assert_eq!(scan(&mut files).len(), 2);
+    let entries = scan(&mut files);
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|e| e.times.last_use <= now()));
     assert!(t.file(&a()).exists());
     files.delete(&a()).unwrap();
     assert!(!t.file(&a()).exists());
@@ -557,8 +604,7 @@ fn reset_with_a_fault_at_each_point_continues() {
 #[test]
 #[cfg_attr(not(debug_assertions), ignore = "no fault points")]
 fn unused_store_is_deleted_after_a_fault_at_each_point() {
-    // The flag is false for a store on another volume. There, a missing LOCK
-    // looks like an unmounted path, so the marker must know how far it came.
+    // The flag is false for a store on another volume.
     for home_volume in [true, false] {
         let make = || {
             let t = Temp::filled();
@@ -569,9 +615,13 @@ fn unused_store_is_deleted_after_a_fault_at_each_point() {
             let hit = each_point("unused", mode, &make, &|t, _, at| {
                 let _ = stores::continue_deletions(&t.home, None);
                 stores::delete_unused(&t.home, None).unwrap();
-                // After a crash an empty directory can stay.
-                let left = fs::read_dir(&t.path).map_or(0, |d| d.count());
-                assert_eq!(left, 0, "{at}");
+                // After a crash LOCK and ID can stay, but no plaintext.
+                assert_eq!(t.plaintext(), 0, "{at}");
+                let left = files::names(&t.path).unwrap();
+                assert!(
+                    left.iter().all(|n| n == "LOCK" || n == "ID"),
+                    "{at}: {left:?}"
+                );
                 assert_eq!(t.marker(), serde_json::json!([]), "{at}");
             });
             assert_hit(
@@ -650,22 +700,15 @@ fn foreign_files_survive_every_deletion() {
     symlink(&outside, &link).unwrap();
     let directory = tenant.join(format!("s{}", "c".repeat(64)));
     fs::create_dir(&directory).unwrap();
-    let linked_tenant = t.path.join("d".repeat(64));
-    let target = t.base.join("target");
-    fs::create_dir(&target).unwrap();
-    let target_file = target.join(format!("s{}", "a".repeat(64)));
-    fs::write(&target_file, "keep").unwrap();
-    symlink(&target, &linked_tenant).unwrap();
-
     scan(&mut t.open());
     stores::purge(&t.home, Some(&t.path), &[1; 32]).unwrap();
     stores::reset(&t.home, Some(&t.path)).unwrap();
     stores::delete_unused(&t.home, None).unwrap();
     assert_eq!(t.plaintext(), 0);
-    for path in foreign.iter().chain([&outside, &target_file]) {
+    for path in foreign.iter().chain([&outside]) {
         assert_eq!(fs::read_to_string(path).unwrap(), "keep", "{path:?}");
     }
-    assert!(link.is_symlink() && linked_tenant.is_symlink() && directory.is_dir());
+    assert!(link.is_symlink() && directory.is_dir());
     // It has no LOCK now, so it is not ours any more.
     assert_eq!(t.marker(), serde_json::json!([]));
     let mut files = Files::new(&t.home, &t.path);
@@ -778,18 +821,289 @@ fn pending_purge_does_not_continue_in_a_store_with_another_id() {
 }
 
 #[test]
-fn unreadable_tenant_does_not_stop_the_deletion_of_others() {
+fn symlinked_tenant_is_never_followed_or_reported_as_deleted() {
     let t = Temp::filled();
-    let mode = |m| {
-        let dir = t.file(&a()).parent().unwrap().to_path_buf();
-        fs::set_permissions(dir, Permissions::from_mode(m)).unwrap();
-    };
-    mode(0o000);
-    assert_eq!(stores::reset(&t.home, Some(&t.path)), Err(Fault::Io));
-    assert!(!t.file(&b()).exists());
-    mode(0o700);
+    let mut files = t.open();
+    let (dir, out) = (
+        t.file(&a()).parent().unwrap().to_path_buf(),
+        t.base.join("out"),
+    );
+    fs::rename(&dir, &out).unwrap();
+    symlink(&out, &dir).unwrap();
+    let old = fs::metadata(t.file(&a())).unwrap().modified().unwrap();
+    assert_eq!(files.delete(&a()), Err(Fault::Io));
+    assert_eq!(files.read(&a()), Err(Fault::Io));
+    assert_eq!(files.touch(&a(), now()), Err(Fault::Io));
+    assert_eq!(files.write(&a(), times(), NEW, &|| true), Err(Fault::Io));
+    assert_eq!(scan(&mut files).len(), 1);
+    drop(files);
+    let purge = stores::purge(&t.home, Some(&t.path), &[1; 32]);
+    assert_eq!(purge, Err(Fault::Foreign));
+    assert_eq!(stores::reset(&t.home, Some(&t.path)), Err(Fault::Foreign));
+    assert!(!t.file(&b()).exists()); // It does not stop the others.
+    let meta = fs::metadata(t.file(&a())).unwrap();
+    assert_eq!((t.plaintext(), meta.modified().unwrap()), (1, old));
+    fs::remove_file(&dir).unwrap();
+    fs::rename(&out, &dir).unwrap();
     drop(t.open()); // Continues the reset.
     assert_eq!(t.plaintext(), 0);
+}
+
+#[test]
+fn only_an_absent_path_counts_as_a_deleted_store() {
+    for file in [false, true] {
+        for configured in [false, true] {
+            let t = Temp::filled();
+            let moved = t.base.join("bigger-disk");
+            fs::rename(&t.path, &moved).unwrap();
+            if file {
+                fs::write(&t.path, "").unwrap();
+            } else {
+                symlink(&moved, &t.path).unwrap();
+            }
+            let path = configured.then_some(&*t.path);
+            for _ in 0..2 {
+                assert_eq!(stores::reset(&t.home, path), Err(Fault::Foreign));
+                assert_eq!(
+                    (t.plaintext(), t.marker().as_array().unwrap().len()),
+                    (2, 1)
+                );
+            }
+            fs::remove_file(&t.path).unwrap();
+            fs::rename(&moved, &t.path).unwrap();
+            assert_eq!(stores::reset(&t.home, path), Ok(2));
+            assert_eq!(t.plaintext(), 0);
+        }
+    }
+}
+
+#[test]
+fn deletion_in_a_store_that_another_home_adopted() {
+    for state in ["delete", "creating"] {
+        for tenant in [None, Some([1; 32])] {
+            for configured in [false, true] {
+                let t = Temp::filled();
+                t.set_marker("state", state.into());
+                t.set_marker("cleared", true.into()); // From the first version.
+                fs::write(t.path.join(files::ID), "ab".repeat(16)).unwrap();
+                assert_eq!(stores::delete_unused(&t.home, None), Err(Fault::Missing));
+                let again = stores::continue_deletions(&t.home, None);
+                assert_eq!(again.is_err(), state == "delete");
+                assert_eq!(
+                    (t.plaintext(), t.marker().as_array().unwrap().len()),
+                    (2, 1)
+                );
+                // Only the user can continue it.
+                let path = configured.then_some(&*t.path);
+                stores::command(&t.home, path, tenant, stores::LIMIT).unwrap();
+                assert_eq!(t.plaintext(), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn retired_store_that_lost_its_lock_is_deleted_by_a_reset() {
+    let t = Temp::filled();
+    fs::remove_file(t.path.join("LOCK")).unwrap();
+    assert_eq!(stores::delete_unused(&t.home, None), Err(Fault::Missing));
+    assert_eq!(stores::reset(&t.home, None), Ok(2));
+    assert!(!t.path.exists());
+    assert_eq!(t.marker(), serde_json::json!([]));
+}
+
+#[test]
+fn damaged_marker_is_repaired_by_a_reset_that_does_not_claim_success() {
+    for text in ["", "{cut"] {
+        let t = Temp::filled();
+        let (marker, bad) = (t.home.join(stores::MARKER), t.home.join(stores::BAD_MARKER));
+        fs::write(&marker, text).unwrap();
+        assert_eq!(Files::new(&t.home, &t.path).probe(), Err(Fault::Io));
+        assert_eq!(stores::delete_unused(&t.home, None), Err(Fault::Io));
+        let purge = stores::purge(&t.home, Some(&t.path), &[1; 32]);
+        assert_eq!(
+            (purge, t.plaintext(), bad.exists()),
+            (Err(Fault::Io), 2, false)
+        );
+        for _ in 0..2 {
+            assert_eq!(stores::reset(&t.home, Some(&t.path)), Err(Fault::Io));
+            assert_eq!(t.plaintext(), 0);
+        }
+        assert_eq!(stores::unknown_stores(&t.home).unwrap(), Some(bad.clone()));
+        assert_eq!(fs::read_to_string(&bad).unwrap(), text);
+        assert_eq!(fs::metadata(&bad).unwrap().mode() & 0o7777, 0o600);
+        save(&mut t.open(), &a(), OLD); // The store works again.
+        fs::remove_file(&bad).unwrap();
+        assert_eq!(stores::reset(&t.home, Some(&t.path)), Ok(1));
+    }
+}
+
+#[test]
+fn wrong_modes_on_our_objects_are_repaired() {
+    let t = Temp::filled();
+    let (file, marker) = (t.file(&a()), t.home.join(stores::MARKER));
+    let tenant = file.parent().unwrap().to_path_buf();
+    let (lock, id) = (t.path.join("LOCK"), t.path.join("ID"));
+    let all = [&t.path, &lock, &id, &marker, &tenant, &file];
+    let set = |path: &Path, m| fs::set_permissions(path, Permissions::from_mode(m)).unwrap();
+    let get = |path: &Path| fs::metadata(path).unwrap().mode() & 0o7777;
+    let good = all.map(|p| get(p));
+    for bad in [0o755, 0o000] {
+        for (path, good) in all.iter().zip(good) {
+            set(path, bad);
+            let mut files = t.open();
+            assert_eq!(payload(&mut files, &a()).unwrap(), OLD, "{path:?} {bad:o}");
+            save(&mut files, &a(), OLD);
+            assert_eq!(get(path), good, "{path:?} {bad:o}");
+        }
+    }
+    // The whole tree, from the inside to the outside.
+    all.iter().rev().for_each(|p| set(p, 0o755));
+    assert_eq!(stores::reset(&t.home, Some(&t.path)), Ok(2));
+    // Not ours alone: a hard link stays refused.
+    fs::hard_link(&lock, t.base.join("link")).unwrap();
+    assert_eq!(Files::new(&t.home, &t.path).probe(), Err(Fault::Foreign));
+}
+
+#[test]
+fn first_start_before_the_volume_is_mounted_leaves_no_entry() {
+    let t = Temp::new();
+    let parent = t.base.join("Volumes");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, Permissions::from_mode(0o555)).unwrap();
+    let path = parent.join("X/cache");
+    assert_eq!(Files::new(&t.home, &path).probe(), Err(Fault::Io));
+    assert_eq!(t.marker(), serde_json::json!([]));
+    fs::set_permissions(&parent, Permissions::from_mode(0o755)).unwrap();
+    Files::new(&t.home, &path).probe().unwrap();
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "no fault points")]
+fn first_open_heals_after_a_fault_at_each_point() {
+    for mode in ["error", "full"] {
+        let hit = each_point("write-new-tenant", mode, &Temp::new, &|t, _, at| {
+            let mut files = t.open();
+            save(&mut files, &a(), NEW);
+            assert_eq!(payload(&mut files, &a()).unwrap(), NEW, "{at}");
+        });
+        assert_hit(
+            &hit,
+            "root.mkdir lock.write id.rename marker.write data.mkdir",
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "no fault points")]
+fn timed_out_command_never_replaces_a_newer_marker() {
+    let t = Temp::filled();
+    let _keep = t.open(); // Holds the store, so both purges stay pending.
+    let gate = t.base.join("gate");
+    for at in "unlink.before unlink.after write.before sync.before rename.before".split(' ') {
+        let _ = fs::remove_file(&gate);
+        let _ = fs::remove_file(t.base.join("gate.reached"));
+        t.set_marker("purge", serde_json::json!([]));
+        fs::write(t.home.join("cache.stores.tmp"), "old").unwrap();
+        let fault = format!("marker.{at}#1=block:{}", gate.display());
+        let result = t.run("late-marker", &fault).unwrap();
+        assert_eq!(result, "[Err(Io), Err(Locked)]", "{at}");
+    }
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "no counters")]
+fn real_syncs_per_write_and_purge() {
+    // Files, directories. New tenant: tenant and root. Rewrite: tenant.
+    // Purge: marker twice, then root, its parent and the full sync.
+    let counts = "[Ok(1), Ok(2), Ok(1), Ok(1), Ok(2), Ok(5)]";
+    assert_eq!(Temp::new().run("syncs", "").unwrap(), counts);
+}
+
+/// Start `op`, wait for `point`, run `change`, and give the result.
+fn change_at(t: &Temp, op: &str, point: &str, change: &dyn Fn()) -> String {
+    let gate = t.base.join("gate");
+    let mut child = t.child(op, &format!("{point}=block:{}", gate.display()));
+    wait_for(&t.base.join("gate.reached"));
+    change();
+    File::create(&gate).unwrap();
+    assert!(child.wait().unwrap().success());
+    fs::read_to_string(t.base.join("result")).unwrap()
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "no fault points")]
+fn store_that_changes_during_an_operation() {
+    // Another ID after the first unlink: no unlink after that.
+    let t = Temp::filled();
+    let result = change_at(&t, "reset", "data.unlink.after#1", &|| {
+        fs::write(t.path.join("ID"), "f".repeat(32)).unwrap();
+    });
+    assert_eq!((&*result, t.plaintext()), ("[Err(Missing)]", 1));
+    // Unmounted between the check and the unlink, or during a scan.
+    for op in ["delete", "scan"] {
+        let t = Temp::filled();
+        fs::write(t.file(&a()).with_extension("tmp"), NEW).unwrap();
+        // For `delete`, the second hit is the file itself.
+        let point = if op == "scan" {
+            "data.look.before#1"
+        } else {
+            "data.look.before#2"
+        };
+        let result = change_at(&t, op, point, &|| {
+            fs::rename(&t.path, t.base.join("away")).unwrap();
+        });
+        assert_eq!(result, "[Err(Missing)]", "{op}");
+    }
+}
+
+#[test]
+fn used_equals_the_blocks_on_the_disk() {
+    let t = Temp::filled();
+    let mut files = t.open();
+    let check = |files: &mut Files| {
+        let blocks = |p: PathBuf| fs::metadata(p).unwrap().blocks() * 512;
+        let all = t.walk().into_iter().filter(|p| p.starts_with(&t.path));
+        assert_eq!(files.space().unwrap().used, all.map(blocks).sum::<u64>());
+    };
+    for _ in 0..2 {
+        scan(&mut files); // The second scan in one engine starts from zero.
+        check(&mut files);
+    }
+    for size in [100_000, 10, 50_000] {
+        save(&mut files, &a(), &vec![7; size]);
+        check(&mut files);
+    }
+    files.delete(&a()).unwrap();
+    check(&mut files);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "no fault points")]
+fn used_counts_a_temporary_file_that_stays() {
+    let t = Temp::filled();
+    let result = t.run("used-tmp", "data.unlink.before=error").unwrap();
+    let tmp = fs::metadata(t.file(&a()).with_extension("tmp")).unwrap();
+    assert!(tmp.blocks() > 0);
+    assert_eq!(result, format!("[Ok({})]", tmp.blocks() * 512));
+}
+
+#[test]
+fn stale_temporary_files_are_retried_and_deleted_with_the_key() {
+    let t = Temp::filled();
+    let mut files = t.open();
+    let tmp = t.file(&a()).with_extension("tmp");
+    // A directory blocks the write and cannot be unlinked, so it is stale.
+    fs::create_dir(&tmp).unwrap();
+    assert_eq!(files.write(&a(), times(), NEW, &|| true), Err(Fault::Io));
+    fs::remove_dir(&tmp).unwrap();
+    fs::write(&tmp, NEW).unwrap();
+    files.space().unwrap(); // Any call retries it.
+    assert!(!tmp.exists());
+    // This one is not known as stale: only `delete` can remove it.
+    fs::write(&tmp, NEW).unwrap();
+    files.delete(&a()).unwrap();
+    assert!(!tmp.exists());
 }
 
 #[test]
