@@ -19,6 +19,8 @@
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
+	<key>ExitTimeOut</key>
+	<integer>150</integer>
 	<key>LimitLoadToSessionType</key>
 	<array>
 		<string>Aqua</string>

@@ -86,32 +86,55 @@ Files are JSONC (comments and trailing commas are allowed). At startup the proxy
 
 ## Cache privacy and upgrades
 
-**Disk stores plaintext conversations and media.** The template for a new, empty home enables RAM and disk. To prevent persistence, set `CACHE_LAYERS=ram` before first start and save `{"cache":{"layers":["ram"]}}` in `config.jsonc`. Keep this setting when you restart. Check the service environment because it overrides the file.
-
-Before replacing an old binary, add your choice to the existing config. Without an explicit layer list, existing configs stay RAM-only. Old RAM state cannot migrate. Ask clients to resend once. Use the same home and tenant after restart to reuse retained disk state.
+The cache is in RAM. With the disk layer (hybrid), a copy is also on disk, so sessions survive a restart. Hybrid is on only when you select it, in `config.jsonc` or with `CACHE_LAYERS=ram,disk`:
 
 ```json
-{"cache":{"layers":["ram","disk"],"on_disk_error":"require_disk","promote":true,"disk":{"path":"cache"}}}
+{"cache":{"layers":["ram","disk"]}}
 ```
 
-`layers` lists read priority. Reverse the list for disk first, or use `["disk"]` for disk alone. When disk is enabled, a successful turn requires a disk commit. `allow_volatile` stops startup. Apply changes at restart. Override fields separately with names such as `CACHE_LAYERS=disk,ram`, `CACHE_PROMOTE=false` or `CACHE_RAM_MAX_MIB=512`.
+The template for a new, empty home selects it. An existing config without `cache.layers` stays RAM-only. For RAM only, set `["ram"]`. The environment of the service overrides the file. Restart the service after a change.
 
-| Layer | `max_mib` | `max_sessions` | `max_media` | `idle_secs` | `low_pct` / `high_pct` |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| RAM | 2048 | 10000 | 50000 | 1800 | 75 / 90 |
-| Disk | 5120 | 50000 | 200000 | 86400 | 80 / 90 |
+**The disk layer stores plaintext**: the messages of each session (prompts, replies, tool calls and results) and the images. It does not store proxy keys, provider keys or `Authorization` values. Tenants and sessions have hashed file names.
 
-The default directory is `$DELTA_PROXY_HOME/cache`. Relative paths start at the proxy home. For an absolute path, choose a dedicated private local directory. Keep another 1024 MiB free (`min_free_mib`). Use encryption if needed and exclude the directory from backups. Expiry is not secure deletion.
+- **Where:** `$DELTA_PROXY_HOME/cache`, or `cache.disk.path` (`CACHE_DISK_PATH`). Use a dedicated directory on a local disk. Directories have mode `0700` and files `0600`. Use disk encryption, and exclude the directory from backups.
+- **How long:** until `session_ttl_secs` or `media_ttl_secs` after the last use (24 h by default). An image stays as long as the longest session that uses it. A running proxy deletes expired files within about two minutes. While the proxy is stopped, nothing expires.
+- **How much:** `cache.disk.max_mib` (5120) at most, and `cache.disk.min_free_mib` (1024) stays free on the volume.
 
-These are configured budgets, not process limits. Do not rely on exact accounting, scheduled cleanup or automatic recovery from disk faults. For a clean start, stop the old process, use a new private home and store, and have clients resend. This does not erase the old data. Do not edit `HEAD` or restore old files over a live cache. See [architecture](docs/ARCHITECTURE.md#cache-configuration-and-limits) for gaps.
+**Restart.** With hybrid, clients continue their sessions. With RAM only, or if a file is absent, each client sends its full history once. On a stop, the proxy waits up to 120 s for active turns, then up to 15 s to save. So the service files allow 150 s (`ExitTimeOut`, `TimeoutStopSec`). Update an older service file before you use hybrid.
+
+**Turn hybrid off.** Set `["ram"]` and restart. The proxy deletes the store that it does not use any more. To be sure, stop the proxy and run `delta-proxy cache reset --confirm`.
+
+**Roll back to v0.1.2.** That version ignores the store: it does not read, expire or delete it. If the plaintext must go, stop the proxy and run the reset **with the new binary** first. Then install v0.1.2. Clients send their full history once.
 
 ## Offline cache commands
 
-Stop the proxy. Set `DELTA_PROXY_HOME` to its absolute, physical home path (mode `0700`). Use the same disk path and enable the disk layer. Each command requires exclusive access to both the home and the store. Missing or inconsistent identities stop the command. No command creates a store.
+Stop the service first. The commands refuse while the proxy runs. Run them as the service user. They use the same home as the server: `DELTA_PROXY_HOME`, or `~/.minimal-agent/delta-proxy`. If the service file sets `DELTA_PROXY_HOME` or `CACHE_*`, set the same values for the command. They also work with the disk layer off.
 
-- `delta-proxy cache status` reports the identity state, generation, indexed session and media counts, payload bytes and disk limit. It does not verify payloads.
-- `delta-proxy cache purge --tenant-stdin --confirm` reads one resolved tenant ID from a private pipe, not an argument. Supply the 64 lowercase hex digits of SHA-256 over the normalized upstream URL, a newline and the client's Authorization header bytes (empty if absent). Do not supply credentials. This removes both sessions and standalone media for that tenant in the active generation. If a batch fails, retry before restart.
-- `delta-proxy cache reset --confirm` discards all tenants and starts an empty generation. Use it to return from RAM-only mode. If status shows `resetting`, repeat the confirmed reset to finish the change. A reset does not securely erase old files or backups.
+| Command | Effect |
+| --- | --- |
+| `delta-proxy cache status` | Shows for each store: path, state, check, format, number of files, bytes and pending deletions. Changes nothing. |
+| `delta-proxy cache purge --tenant-stdin --confirm` | Deletes all sessions and images of one tenant. |
+| `delta-proxy cache reset --confirm` | Deletes all sessions and images of all tenants. |
+
+Exit codes: `0` done, `1` failed or not complete, `2` wrong arguments.
+
+- `Done` means that the files are deleted and the deletion is synced to the disk. After a failure or after 60 s, the command shows what is pending. The next proxy start, purge or reset continues it.
+- **A purge of one tenant also deletes, for all tenants, each store that the configuration does not use:** a former `cache.disk.path`, or the store when the disk layer is off.
+- Snapshots (APFS, Time Machine) and backups are not included. This is not a secure erase of the disk blocks.
+- If a directory is not a store of this version, the command deletes nothing there and tells you what to do.
+
+To stop the service on macOS, use `launchctl bootout user/$(id -u)/com.gaston.delta-proxy` (`kill` is not sufficient, launchd starts it again). On Linux, use `systemctl --user stop delta-proxy`.
+
+A tenant is one upstream URL with one client `Authorization` value. Purge reads its id from stdin: the SHA-256 of the URL, a newline and the value. Use the complete URL that the proxy calls, with a lowercase host and `/chat/completions`. For a client that sends no `Authorization`, press only Enter. In bash:
+
+```bash
+url=https://api.openai.com/v1/chat/completions
+read -rsp 'Authorization value (Bearer ...): ' auth; echo
+printf '%s\n%s' "$url" "$auth" | shasum -a 256 | cut -c1-64 | delta-proxy cache purge --tenant-stdin --confirm
+unset auth
+```
+
+The value does not go into the shell history or a process argument. `Deleted files: 0` can mean a wrong URL or value. If you do not know the value, use reset.
 
 ## Environment Variables
 
@@ -125,7 +148,7 @@ Stop the proxy. Set `DELTA_PROXY_HOME` to its absolute, physical home path (mode
 | `MAX_BODY_MB` | `90` | Decompressed request body cap in MiB (after gzip decompression). It must fit a full resend of the longest session: a client resends the complete history after an eviction or a proxy restart. |
 | `SESSION_TTL_SECS` | `86400` | Idle session lifetime in seconds, and the maximum for `x-delta-session-ttl`. Active in-flight sessions are not evicted. |
 | `MEDIA_TTL_SECS` | `86400` | Media cache entry lifetime in seconds, and the maximum for `x-delta-media-ttl`. |
-| `MEDIA_CAP_MB` | unset | Legacy alias for `CACHE_RAM_MEDIA_MAX_MIB`. Do not set both at the same level. Disk-only mode ignores the RAM cap. |
+| `MEDIA_CAP_MB` | unset | Legacy. `cache.ram.max_mib` (`CACHE_RAM_MAX_MIB`, 2048) limits all RAM of the cache. |
 | `UPSTREAM_IDLE_TIMEOUT_SECS` | `300` | Longest wait for the next upstream bytes (headers or a body chunk). 300 s leaves room for a reasoning model that sends nothing before its first token. A stall ends the delta stream with an SSE error event `upstream_timeout`, and nothing is committed. |
 | `UPSTREAM_TOTAL_TIMEOUT_SECS` | `900` | Longest time for one upstream request, from connect to the last byte, on the delta and the passthrough route. Same failure as the idle timeout. |
 | `MAX_RESPONSE_MB` | `64` | Cap on the bytes of one upstream reply on the delta route. Over the cap: SSE error event `upstream_too_large`, no commit. |
@@ -208,13 +231,13 @@ The line is `delta-proxy <label> (<short sha> <date> <target> <channel>)`. A loc
 
 Use launchd to run the proxy, not `nohup`. Then launchd starts it again when it exits or crashes. The template is [`deploy/com.gaston.delta-proxy.plist`](deploy/com.gaston.delta-proxy.plist).
 
-To deploy to a macOS host over SSH, use [`deploy/deploy.sh`](deploy/deploy.sh). It fetches and checks out the ref on the host, builds, renders the plist, reloads the agent in `user/<uid>`, waits for `/healthz`, and prints the sha, version and priority. Run it again with the same ref for the same result.
+To deploy to a macOS host over SSH, use [`deploy/deploy.sh`](deploy/deploy.sh). It fetches and checks out the ref on the host, builds, renders the plist, stops the agent in `user/<uid>`, waits up to 160 s for the old process, starts the agent, waits for `/healthz`, and prints the sha, version and priority. Run it again with the same ref for the same result.
 
 ```bash
 deploy/deploy.sh <ssh-host> main   # or a tag or a sha
 ```
 
-The host checkout is `~/Projects/delta-proxy` (set `DELTA_PROXY_DEPLOY_DIR`, relative to the remote home, to change it). The script clones the repo there when the dir is absent, makes the `logs/` dir, and stops when the checkout has tracked changes. The steps below do the same by hand.
+The host checkout is `~/Projects/delta-proxy` (set `DELTA_PROXY_DEPLOY_DIR`, relative to the remote home, to change it). The script clones the repo there when the dir is absent, makes the `logs/` dir, and stops when the checkout has tracked changes. If the build, the start or the health check fails, the script puts the previous binary and service file back and starts them, on macOS and on Linux. The steps below do the same by hand, without the rollback.
 
 The template has two placeholders: `DELTA_PROXY_DIR` (the checkout with the built binary) and `__HOME__` (the home dir of the user, for the log path under `logs/`). Render both with `sed`. The log path assumes the default `DELTA_PROXY_HOME`. Start the proxy one time by hand first, so that it makes the `logs/` dir.
 
@@ -231,12 +254,13 @@ curl -s http://127.0.0.1:8787/healthz
 | Key | Value | Why |
 | --- | --- | --- |
 | `KeepAlive` | `true` | launchd starts the proxy again after it exits, also after `kill -9`. |
+| `ExitTimeOut` | `150` | The proxy finishes its active turns (120 s) and saves (15 s). The launchd default stops it after 20 s. |
 | `LimitLoadToSessionType` | `Aqua`, `Background` | A Mac with no GUI login (a headless server, SSH only) has only the `Background` session. Without this key, `launchctl bootstrap user/<uid>` fails with `5: Input/output error`. |
 | `ProcessType` | `Interactive` | Without it, launchd runs the job at scheduler priority 20. With it, the priority is 31, the same as a process started from a shell. |
 | `Umask` | `63` (octal `077`) | launchd makes the log file with this umask, so the log is `0600`. `deploy.sh` also runs `chmod 600` on an older log. |
 
 1. To restart after a new build: `launchctl kickstart -k user/$(id -u)/com.gaston.delta-proxy`.
-2. To change the plist: `launchctl bootout user/$(id -u)/com.gaston.delta-proxy`, edit, then `launchctl bootstrap` again.
+2. To change the plist: `launchctl bootout user/$(id -u)/com.gaston.delta-proxy`, wait until `launchctl print` does not find the service (up to 150 s), edit, then `launchctl bootstrap` again. To change the binary path, set the complete `ProgramArguments` array: `plutil -replace ProgramArguments.0` inserts an element and keeps the old one.
 3. To check the priority: `ps -o pid,nice,pri,command -p $(pgrep -f target/release/delta-proxy)`. Expect `NI 0` and `PRI 31`.
 4. Stop a manual `nohup` copy before the bootstrap. Two copies cannot both listen on the port.
 
@@ -244,7 +268,7 @@ A LaunchAgent runs only while the `user/<uid>` launchd domain is up. A GUI login
 
 ## Run as a Linux systemd service
 
-Use systemd to run the proxy on Linux. The template is [`deploy/delta-proxy.service`](deploy/delta-proxy.service). It has the same env as the plist, `Restart=always` with `RestartSec=2`, `UMask=0077` (so the log is `0600`) and `NoNewPrivileges=yes`.
+Use systemd to run the proxy on Linux. The template is [`deploy/delta-proxy.service`](deploy/delta-proxy.service). It has the same env as the plist, `Restart=always` with `RestartSec=2`, `TimeoutStopSec=150` (time to finish active turns and save), `UMask=0077` (so the log is `0600`) and `NoNewPrivileges=yes`.
 
 The template has four placeholders:
 

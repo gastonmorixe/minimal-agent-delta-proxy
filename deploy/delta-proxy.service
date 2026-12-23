@@ -26,6 +26,8 @@ Environment=PORT=8787
 Environment=UPSTREAM_URL=https://inference.compute.cheap/v1/chat/completions
 Restart=always
 RestartSec=2
+# 120 s for active turns, 15 s to save, and a margin.
+TimeoutStopSec=150
 UMask=0077
 NoNewPrivileges=yes
 StandardOutput=append:__HOME__/.minimal-agent/delta-proxy/logs/delta-proxy.log
