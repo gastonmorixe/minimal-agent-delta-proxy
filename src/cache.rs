@@ -14,7 +14,8 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fs, io,
+    fs,
+    io::{self, Write as _},
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
     pin::Pin,
@@ -32,6 +33,8 @@ const fn time(real_ms: u64, test_ms: u64) -> Duration {
 }
 /// All disk waits of one turn together (T3).
 const DISK_WAIT: Duration = Duration::from_secs(3);
+/// The part of it for the deletion of unused stores.
+const DELETE_WAIT: Duration = Duration::from_millis(500);
 const BUSY_WAIT: Duration = time(10_000, 1000);
 /// One disk call above this time makes the store `hung` (T4).
 const HUNG: Duration = time(10_000, 4000);
@@ -61,32 +64,46 @@ pub fn parse_id(hash: &str) -> Option<Id> {
 
 // ---- Messages and images ----
 
-/// The base64 text, a newline and the media type, in one buffer. It is also
-/// the payload of the image file.
+/// The base64 text, and the media type for an `image_ref` that names none.
 pub struct Image {
     pub id: Id,
     data: Bytes,
-    end: usize,
+    kind: String,
 }
 impl Image {
     /// `None` unless `b64` is exactly what an encoder writes: the decoder
     /// refuses missing padding, spaces and unused bits (S2).
-    pub fn new(mut b64: String, media_type: &str) -> Option<Arc<Self>> {
+    pub fn new(b64: String, media_type: &str) -> Option<Arc<Self>> {
         let id = Sha256::digest(STANDARD.decode(&b64).ok()?).into();
-        let end = b64.len();
-        b64.reserve_exact(1 + media_type.len());
-        b64.push('\n');
-        b64.push_str(media_type);
-        let data = b64.into();
-        Some(Arc::new(Self { id, data, end }))
+        Some(Arc::new(Self {
+            id,
+            data: b64.into(),
+            kind: media_type.into(),
+        }))
+    }
+    /// The same bytes in the same buffer, with another type.
+    fn with_type(&self, kind: &str) -> Arc<Self> {
+        Arc::new(Self {
+            id: self.id,
+            data: self.data.clone(),
+            kind: kind.into(),
+        })
+    }
+    /// The file holds the base64 text, a newline and the media type.
+    fn payload(&self) -> Bytes {
+        [&self.data, &b"\n"[..], self.kind.as_bytes()]
+            .concat()
+            .into()
     }
     fn load(id: Id, data: Bytes) -> Option<Arc<Self>> {
-        std::str::from_utf8(&data).ok()?;
-        let end = data.iter().position(|b| *b == b'\n')?;
-        Some(Arc::new(Self { id, data, end }))
+        let text = std::str::from_utf8(&data).ok()?;
+        let (b64, kind) = text.split_once('\n')?;
+        let (end, kind) = (b64.len(), kind.into());
+        let data = data.slice(..end);
+        Some(Arc::new(Self { id, data, kind }))
     }
     pub fn media_type(&self) -> &str {
-        std::str::from_utf8(&self.data[self.end + 1..]).unwrap_or_default()
+        &self.kind
     }
 }
 
@@ -136,7 +153,7 @@ fn cut_image(part: &mut Value, media: &Media) -> Result<Option<Arc<Image>>, Stri
         let (kind, image) = parse_id(hash)
             .and_then(|id| media.get(&id))
             .ok_or_else(|| format!("media_missing: {hash}"))?;
-        let kind = word("media_type").unwrap_or(kind);
+        let kind = word("media_type").filter(|k| !k.is_empty()).unwrap_or(kind);
         let mut url = json!({"url": format!("data:{kind};base64,")});
         if let Some(detail) = word("detail") {
             url["detail"] = json!(detail);
@@ -249,7 +266,7 @@ impl Body {
             if i > 0 {
                 out.small.push(b',');
             }
-            m.pieces(|i| i.data.slice(..i.end), &mut |b| out.add(b));
+            m.pieces(|i| i.data.clone(), &mut |b| out.add(b));
         }
         out.small.push(b']');
         out.small.extend_from_slice(tail);
@@ -369,6 +386,10 @@ struct File {
     version: u64,
     ttl: u64,
     allocated: u64,
+    /// False after a store fault, until the new scan finds the file (T5).
+    seen: bool,
+    /// Its time is wrong, because the clock was ahead (C2).
+    touch: bool,
 }
 struct Entry {
     /// The RAM copy.
@@ -394,20 +415,34 @@ impl Entry {
             retry: None,
         }
     }
-    fn saved(&self) -> bool {
+    /// The file holds this version, or did before a store fault.
+    fn on_disk(&self) -> bool {
         self.file
             .as_ref()
-            .is_some_and(|f| f.version == self.version && f.ttl >= self.times.ttl)
+            .is_some_and(|f| f.version == self.version)
+    }
+    fn saved(&self) -> bool {
+        let good = |f: &File| f.seen && f.ttl >= self.times.ttl;
+        self.on_disk() && self.file.as_ref().is_some_and(good)
     }
     fn unsaved(&self) -> bool {
         !self.dead && self.data.is_some() && !self.saved()
     }
+    fn touch(&self) -> bool {
+        self.file.as_ref().is_some_and(|f| f.touch)
+    }
     fn expired(&self, now: u64) -> bool {
         self.times.last_use.saturating_add(self.times.ttl) <= now
     }
+    fn back_off(&mut self) {
+        let delay = self
+            .retry
+            .map_or(RETRY_MIN, |(_, d)| (d * 2).min(RETRY_MAX));
+        self.retry = Some((Instant::now() + delay, delay));
+    }
     /// A session in RAM or an active turn holds the same buffer.
     fn shared(&self) -> bool {
-        matches!(&self.data, Some(Data::Image(i)) if Arc::strong_count(i) > 1)
+        matches!(&self.data, Some(Data::Image(i)) if Arc::strong_count(i) > 1 || !i.data.is_unique())
     }
 }
 
@@ -428,6 +463,8 @@ struct State {
     ram: u64,
     version: u64,
     disk: bool,
+    /// The first probe passed.
+    opened: bool,
     max_ram: u64,
     /// The configured lifetimes of a session and of an image.
     ttl: [u64; 2],
@@ -439,6 +476,8 @@ struct State {
     /// Scans to do. A restart in the middle of a scan needs two.
     scans: u8,
     mid_scan: bool,
+    /// The last scan could not read all directories.
+    partial: bool,
     fault: Option<&'static str>,
     /// The start of the current disk call.
     call: Option<Instant>,
@@ -448,6 +487,8 @@ struct State {
     skew: u64,
     #[cfg(test)]
     panic_on_commit: bool,
+    #[cfg(test)]
+    slow_deletion: Duration,
 }
 impl State {
     fn now(&self) -> u64 {
@@ -466,7 +507,7 @@ impl State {
         e.size = match &data {
             None => 0,
             Some(Data::Session(h)) => text_size(h) + OVERHEAD,
-            Some(Data::Image(i)) => i.data.len() as u64 + OVERHEAD,
+            Some(Data::Image(i)) => (i.data.len() + i.kind.len()) as u64 + OVERHEAD,
         };
         self.ram += e.size;
         e.data = data;
@@ -474,7 +515,7 @@ impl State {
     /// The entry is not wanted in any layer. It stays until its file is gone.
     fn kill(&mut self, key: &Key) {
         self.set_data(key, None);
-        let unscanned = self.disk && self.scans > 0;
+        let unscanned = self.disk && (self.scans > 0 || self.partial);
         if let Some(e) = self.entries.get_mut(key) {
             if e.file.is_none() && !unscanned {
                 self.entries.remove(key);
@@ -495,14 +536,28 @@ impl State {
         self.scans = 1 + self.mid_scan as u8;
     }
     /// Keep an image for `ttl` from `last_use`. The content is the key, so an
-    /// existing file stays valid.
-    fn hold(&mut self, tenant: Id, image: &Arc<Image>, last_use: u64, ttl: u64) -> Key {
+    /// existing file stays valid. Only an upload changes the type (P1).
+    fn hold(
+        &mut self,
+        tenant: Id,
+        image: &Arc<Image>,
+        last_use: u64,
+        ttl: u64,
+        upload: bool,
+    ) -> Key {
         let key = Key {
             tenant,
             kind: Kind::Image,
             id: image.id,
         };
-        if !self.entries.get(&key).is_some_and(|e| e.data.is_some()) {
+        let new = match self.entries.get(&key).and_then(|e| e.data.as_ref()) {
+            Some(Data::Image(held)) => {
+                (upload && !image.kind.is_empty() && held.kind != image.kind)
+                    .then(|| held.with_type(&image.kind))
+            }
+            _ => Some(image.clone()),
+        };
+        if let Some(new) = new {
             let times = Times {
                 created: last_use,
                 last_use,
@@ -514,7 +569,10 @@ impl State {
                 .entry(key)
                 .or_insert(Entry::new(version, times));
             e.dead = false;
-            self.set_data(&key, Some(Data::Image(image.clone())));
+            if upload {
+                (e.version, e.retry) = (version, None); // The file can have another type.
+            }
+            self.set_data(&key, Some(Data::Image(new)));
         }
         let e = self.entries.get_mut(&key).expect("just added");
         e.times.last_use = e.times.last_use.max(last_use);
@@ -522,15 +580,39 @@ impl State {
         self.refill |= !e.saved();
         key
     }
-    fn commit(&mut self, key: Key, history: History, uploads: &[Arc<Image>], ttl: [u64; 2]) -> u64 {
+    fn commit(
+        &mut self,
+        key: Key,
+        mut history: History,
+        uploads: &[Arc<Image>],
+        ttl: [u64; 2],
+    ) -> u64 {
         #[cfg(test)]
         assert!(!std::mem::take(&mut self.panic_on_commit), "test");
         let now = self.now();
         for image in uploads {
-            self.hold(key.tenant, image, now, ttl[1]);
+            self.hold(key.tenant, image, now, ttl[1], true);
         }
-        for (_, image) in history.iter().flat_map(|m| &m.images) {
-            self.hold(key.tenant, image, now, ttl[0].max(ttl[1]));
+        for m in &mut history {
+            let mut images = m.images.clone();
+            for (_, image) in &mut images {
+                let key = self.hold(key.tenant, image, now, ttl[0].max(ttl[1]), false);
+                // A parallel turn can have stored another buffer of it (S2).
+                match &self.entries[&key].data {
+                    Some(Data::Image(held)) if held.data.as_ptr() != image.data.as_ptr() => {
+                        *image = held.clone()
+                    }
+                    _ => {}
+                }
+            }
+            if images
+                .iter()
+                .zip(&m.images)
+                .any(|(a, b)| !Arc::ptr_eq(&a.1, &b.1))
+            {
+                let text = m.text.clone();
+                *m = Arc::new(Msg { text, images });
+            }
         }
         let version = self.next_version();
         let times = Times {
@@ -574,7 +656,9 @@ impl State {
             self.stats.expiries += 1;
             return self.kill(key);
         }
-        let known = e.map_or(self.scans > 0, |e| !e.dead && e.data.is_none());
+        let known = e.map_or(self.scans > 0 || self.partial, |e| {
+            !e.dead && e.data.is_none()
+        });
         if known && !self.patience(true).is_zero() && !self.reads.contains(key) {
             self.reads.push(*key);
         }
@@ -597,25 +681,41 @@ impl State {
         times.ttl = times.ttl.min(ttl);
         let now = self.now();
         let e = self.entries.entry(f.key).or_insert(Entry::new(0, times));
-        e.file.get_or_insert(File {
-            // The content of an image is its key. A session can be older.
-            version: match e.data {
-                Some(Data::Session(_)) => UNKNOWN,
-                _ => e.version,
-            },
-            ttl: f.times.ttl,
-            allocated: f.allocated,
-        });
+        if !e.file.as_ref().is_some_and(|file| file.seen) {
+            // An older session, or an image with an older type, is not the same.
+            let same = match &e.file {
+                Some(_) => {
+                    let used = f.times.last_use == e.times.last_use;
+                    e.on_disk() && (used || f.key.kind == Kind::Image)
+                }
+                None => e.data.is_none(),
+            };
+            e.file = Some(File {
+                version: if same { e.version } else { UNKNOWN },
+                ttl: f.times.ttl,
+                allocated: f.allocated,
+                seen: true,
+                touch: false,
+            });
+        }
         if e.data.is_none() && !e.dead && e.expired(now) {
             self.stats.expiries += 1;
             self.kill(&f.key);
         }
     }
-    fn expire(&mut self, active: &HashSet<Key>) {
+    /// Also during a turn: it owns its copy, and its commit stores all again.
+    fn expire(&mut self) {
         let now = self.now();
-        let old = |(k, e): (&Key, &Entry)| {
-            (!e.dead && e.expired(now) && !active.contains(k)).then_some(*k)
-        };
+        // The clock was ahead. The engine refuses the same files (C2).
+        let ahead = |e: &&mut Entry| !e.dead && e.times.last_use > now + 300;
+        for e in self.entries.values_mut().filter(ahead) {
+            e.times.last_use = now;
+            if let Some(f) = &mut e.file {
+                f.touch = true;
+                self.refill = true;
+            }
+        }
+        let old = |(k, e): (&Key, &Entry)| (!e.dead && e.expired(now)).then_some(*k);
         let keys: Vec<_> = self.entries.iter().filter_map(old).collect();
         self.stats.expiries += keys.len() as u64;
         keys.iter().for_each(|k| self.kill(k));
@@ -675,9 +775,11 @@ impl State {
         self.refill = false;
         let now = Instant::now();
         for (key, e) in &self.entries {
-            if e.dead || e.unsaved() {
+            if e.dead || e.unsaved() || e.touch() {
                 self.refill = true;
-                let due = e.retry.is_none_or(|(at, _)| at <= now);
+                // The scan can still confirm this file.
+                let open = e.on_disk() && e.file.as_ref().is_some_and(|f| !f.seen);
+                let due = !open && e.retry.is_none_or(|(at, _)| at <= now);
                 if due && (e.dead || self.fault.is_none()) {
                     match active.contains(key) {
                         true => self.live.push_back(*key),
@@ -686,6 +788,14 @@ impl State {
                 }
             }
         }
+    }
+    /// Forget each file that the complete scan did not find (T5).
+    fn confirm(&mut self) {
+        for e in self.entries.values_mut().filter(|e| !e.dead) {
+            e.file.take_if(|f| !f.seen);
+        }
+        self.entries
+            .retain(|_, e| e.dead || e.data.is_some() || e.file.is_some());
     }
     fn unsaved(&self) -> (usize, u64) {
         let list = self.entries.iter().filter(|(_, e)| e.unsaved());
@@ -697,7 +807,11 @@ impl State {
     fn report(&self, turns: usize) -> String {
         let (sessions, bytes) = self.unsaved();
         let hung = self.call.is_some_and(|c| c.elapsed() > HUNG);
-        let state = if hung { Some("hung") } else { self.fault };
+        let state = match self.fault {
+            _ if hung => Some("hung"),
+            None if !self.opened => Some("opening"),
+            fault => fault,
+        };
         let reason = match state {
             _ if !self.disk => "ram_only",
             Some(f) if f != "full" || bytes > 0 => f,
@@ -719,7 +833,11 @@ impl State {
              disk={} scan={} sessions={} images={} ram_bytes={} ram_max_bytes={} disk_bytes={} disk_free_bytes={}\n\
              hits={} misses={} evictions={} expiries={} reads={} writes={} written_bytes={} failures={} panics={}",
             if self.disk { state.unwrap_or("ok") } else { "off" },
-            if self.disk && self.scans > 0 { "running" } else { "done" },
+            match self.disk {
+                true if self.scans > 0 => "running",
+                true if self.partial => "partial",
+                _ => "done",
+            },
             count(Kind::Session), count(Kind::Image), self.ram, self.max_ram,
             self.space.used, self.space.free, s.hits, s.misses, s.evictions, s.expiries,
             s.reads, s.writes, s.written, s.failures, s.panics,
@@ -757,7 +875,7 @@ impl Shared {
     fn sweep(&self) {
         self.with(|s| {
             let active = lock(&self.active);
-            s.expire(&active);
+            s.expire();
             s.trim(&active);
         });
         self.wake.notify_all();
@@ -801,6 +919,7 @@ impl Cache {
             ram: 0,
             version: 0,
             disk: cfg.cache.layers.iter().any(|l| l == "disk"),
+            opened: false,
             max_ram: cfg.cache.ram.max_bytes,
             ttl: [cfg.session_ttl.as_secs(), cfg.media_ttl.as_secs()],
             live: VecDeque::new(),
@@ -809,6 +928,7 @@ impl Cache {
             reads: vec![],
             scans: 1,
             mid_scan: false,
+            partial: false,
             fault: None,
             call: None,
             space: Space::default(),
@@ -816,6 +936,8 @@ impl Cache {
             skew: 0,
             #[cfg(test)]
             panic_on_commit: false,
+            #[cfg(test)]
+            slow_deletion: Duration::ZERO,
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(state),
@@ -834,8 +956,14 @@ impl Cache {
                 s.call = None;
                 s.fault = store.is_err().then_some("io_error");
             });
+            let mut unused = Unused::new(&cache);
             if let Ok(Some(store)) = store {
-                Disk::new(shared2, store, &cache).run();
+                return Disk::new(shared2, store, &cache, unused).run();
+            }
+            while !shared2.closed.load(SeqCst) && !unused.done {
+                unused.delete();
+                let s = lock(&shared2.state);
+                drop(shared2.wake.wait_timeout(s, TICK));
             }
         })?;
         // Not on the disk thread: a hung disk must not keep expired plaintext.
@@ -930,6 +1058,8 @@ impl Cache {
                     }
                 }
             }
+            // After the turn has its data, so that this cannot remove it.
+            s.trim(&lock(&self.0.active));
         });
         turn
     }
@@ -945,7 +1075,11 @@ impl Cache {
             Data::Image(i) => Some(i.clone()),
             Data::Session(_) => None,
         });
-        held.flatten().unwrap_or(image)
+        match held.flatten() {
+            Some(held) if held.kind == image.kind => held,
+            Some(held) => held.with_type(&image.kind),
+            None => image,
+        }
     }
 
     /// Store a complete turn. The result is (stored, durable).
@@ -999,7 +1133,14 @@ impl Cache {
         loop {
             self.0.wake.notify_all();
             let (left, disk) = self.0.with(|s| (s.unsaved(), s.disk)).unwrap_or_default();
-            let done = !disk || left.1 == 0 && lock(&self.0.active).is_empty();
+            let done = left.1 == 0 && lock(&self.0.active).is_empty();
+            if !disk {
+                // Directly, because the process ends before the log thread writes.
+                let (n, bytes) = left;
+                let line = format!("RAM only: this stop drops sessions={n} bytes={bytes}");
+                let _ = writeln!(io::stderr(), "delta-proxy: {line}");
+                return (0, 0);
+            }
             if done || Instant::now() >= end {
                 return left;
             }
@@ -1035,7 +1176,12 @@ impl Cache {
     /// All wanted disk work is done.
     pub fn settled(&self) -> bool {
         let s = lock(&self.0.state);
-        s.call.is_none() && s.fault.is_none() && !s.entries.values().any(|e| e.dead || e.unsaved())
+        s.call.is_none()
+            && s.fault.is_none()
+            && !s
+                .entries
+                .values()
+                .any(|e| e.dead || e.unsaved() || e.touch())
     }
     pub fn panic_on_commit(&self) {
         lock(&self.0.state).panic_on_commit = true;
@@ -1084,6 +1230,43 @@ pub fn lock_home(home: &Path, limit: Duration) -> io::Result<fs::File> {
 
 // ---- The disk thread ----
 
+/// The deletion of the stores that the configuration does not use (C3). It
+/// never touches the configured store. Only the disk thread runs it, because
+/// the engine changes the same marker.
+struct Unused {
+    cfg: CacheConfig,
+    done: bool,
+    next: Instant,
+    delay: Duration,
+}
+impl Unused {
+    fn new(cfg: &CacheConfig) -> Self {
+        Self {
+            cfg: cfg.clone(),
+            done: cfg.home.as_os_str().is_empty(),
+            next: Instant::now(),
+            delay: RETRY_MIN,
+        }
+    }
+    fn due(&self) -> bool {
+        !self.done && Instant::now() >= self.next
+    }
+    fn delete(&mut self) {
+        if !self.due() {
+            return;
+        }
+        let on = self.cfg.layers.iter().any(|l| l == "disk");
+        let path = on.then_some(self.cfg.disk_path.as_path());
+        let run = || stores::delete_unused(&self.cfg.home, path);
+        self.done = catch_unwind(AssertUnwindSafe(run)).is_ok_and(|r| r.is_ok());
+        if !self.done {
+            log("cache deletion pending");
+        }
+        self.next = Instant::now() + self.delay;
+        self.delay = (self.delay * 2).min(RETRY_MAX);
+    }
+}
+
 struct Disk {
     shared: Arc<Shared>,
     store: Box<dyn Store>,
@@ -1094,6 +1277,14 @@ struct Disk {
     /// The keys of the current call and of the current job, for T6.
     current: Option<Key>,
     job: Option<Key>,
+    /// The version that the current call writes.
+    writing: Option<u64>,
+    /// The images of the current job.
+    images: HashSet<Key>,
+    /// Directories that this scan could not read, and the next try.
+    skipped: u32,
+    again: Option<(Instant, Duration)>,
+    unused: Unused,
     next_probe: Instant,
     delay: Duration,
     ok_since: Instant,
@@ -1110,7 +1301,7 @@ fn word(f: Fault) -> &'static str {
     }
 }
 impl Disk {
-    fn new(shared: Arc<Shared>, store: Box<dyn Store>, cfg: &CacheConfig) -> Self {
+    fn new(shared: Arc<Shared>, store: Box<dyn Store>, cfg: &CacheConfig, unused: Unused) -> Self {
         Self {
             shared,
             store,
@@ -1119,6 +1310,11 @@ impl Disk {
             check: true,
             current: None,
             job: None,
+            writing: None,
+            images: HashSet::new(),
+            skipped: 0,
+            again: None,
+            unused,
             next_probe: Instant::now(),
             delay: RETRY_MIN,
             ok_since: Instant::now(),
@@ -1130,11 +1326,19 @@ impl Disk {
             if catch_unwind(AssertUnwindSafe(|| self.step())).is_err() {
                 log("disk job panic: key dropped");
                 let (key, job) = (self.current.take(), self.job.take());
+                self.images.clear();
+                let writing = self.writing.take();
                 self.with(|s| {
                     s.stats.panics += 1;
                     s.call = None;
                     s.reads.clear();
-                    key.iter().for_each(|k| s.kill(k));
+                    if let Some(k) = &key {
+                        // Not a newer version in RAM.
+                        let old = |e: &Entry| e.data.is_none() || Some(e.version) == writing;
+                        if s.entries.get(k).is_some_and(old) {
+                            s.kill(k);
+                        }
+                    }
                 });
                 job.into_iter().for_each(|k| self.back_off(&k));
                 if key.is_none() {
@@ -1212,21 +1416,19 @@ impl Disk {
         };
         match ready.and_then(|()| self.call(None, |s| s.probe())) {
             Err(f) => self.degrade(word(f)),
-            Ok(()) if old.is_none() => {}
+            Ok(()) if old.is_none() => self.with(|s| s.opened = true),
             Ok(()) => {
                 log("cache disk ok");
                 self.ok_since = Instant::now();
-                let other = matches!(old, Some("missing" | "locked" | "foreign"));
                 self.with(|s| {
+                    s.opened = true;
                     s.fault = None;
                     s.refill = true;
                     s.entries.values_mut().for_each(|e| e.retry = None);
-                    if other {
-                        // Possibly not the same files: RAM writes all again.
-                        s.entries.retain(|_, e| e.dead || e.data.is_some());
-                        for e in s.entries.values_mut().filter(|e| !e.dead) {
-                            e.file = None;
-                        }
+                    if old != Some("full") {
+                        // Possibly not the same files.
+                        let files = s.entries.values_mut().filter_map(|e| e.file.as_mut());
+                        files.for_each(|f| f.seen = false);
                         s.rescan();
                     }
                 });
@@ -1237,8 +1439,7 @@ impl Disk {
         self.with(|s| {
             s.refill = true;
             if let Some(e) = s.entries.get_mut(key) {
-                let delay = e.retry.map_or(RETRY_MIN, |(_, d)| (d * 2).min(RETRY_MAX));
-                e.retry = Some((Instant::now() + delay, delay));
+                e.back_off();
             }
         });
     }
@@ -1275,11 +1476,25 @@ impl Disk {
                     self.failed(&key, f);
                 }
                 self.job = None;
+                self.images.clear();
                 self.shared.tick.send_replace(());
             }
         }
-        let s = lock(&self.shared.state);
+        let mut s = lock(&self.shared.state);
         let idle = s.live.is_empty() && s.idle.is_empty() && s.reads.is_empty();
+        if !busy && idle && self.unused.due() {
+            // It can take long, so a turn waits only a short time for it. Not
+            // zero: usually nothing is to delete, and a read must not be lost.
+            let now = Instant::now();
+            s.call = Some(now.checked_sub(DISK_WAIT - DELETE_WAIT).unwrap_or(now));
+            #[cfg(test)]
+            let slow = s.slow_deletion;
+            drop(s);
+            #[cfg(test)]
+            std::thread::sleep(slow);
+            self.unused.delete();
+            return self.with(|s| s.call = None);
+        }
         if !busy && idle && !self.shared.closed.load(SeqCst) {
             drop(self.shared.wake.wait_timeout(s, TICK));
         }
@@ -1293,11 +1508,13 @@ impl Disk {
         });
         if dead {
             self.delete(key)?;
+        } else if save.is_none() {
+            self.correct_time(key)?;
         }
         match save {
             Some((data, version, times)) if self.fault().is_none() => {
                 let payload = match data {
-                    Data::Image(i) => i.data.clone(),
+                    Data::Image(i) => i.payload(),
                     Data::Session(h) => {
                         self.save_images(key.tenant, &h, times)?;
                         encode(&h).into()
@@ -1321,21 +1538,59 @@ impl Disk {
         });
         Ok(())
     }
+    fn correct_time(&mut self, key: &Key) -> Result<(), Fault> {
+        let time = |s: &mut State| {
+            s.entries
+                .get(key)
+                .filter(|e| e.touch())
+                .map(|e| e.times.last_use)
+        };
+        let Some(last_use) = self.with(time) else {
+            return Ok(());
+        };
+        let found = self.call(Some(*key), |s| s.touch(key, last_use))?;
+        self.with(|s| {
+            if let Some(e) = s.entries.get_mut(key) {
+                match &mut e.file {
+                    Some(f) if found => (f.touch, e.retry) = (false, None),
+                    file => *file = None,
+                }
+                if e.file.is_none() && e.data.is_none() {
+                    s.entries.remove(key);
+                }
+            }
+        });
+        Ok(())
+    }
     /// A session is durable only with all its images, so they go first (S2).
     fn save_images(&mut self, tenant: Id, history: &History, t: Times) -> Result<(), Fault> {
+        let image = |i: &Arc<Image>| Key {
+            tenant,
+            kind: Kind::Image,
+            id: i.id,
+        };
+        let all = history.iter().flat_map(|m| &m.images);
+        self.images = all.map(|(_, i)| image(i)).collect();
         let mut seen = HashSet::new();
         for (_, image) in history.iter().flat_map(|m| &m.images) {
             if !seen.insert(image.id) {
                 continue;
             }
             let held = self.shared.with(|s| {
-                let key = s.hold(tenant, image, t.last_use, t.ttl);
+                let key = s.hold(tenant, image, t.last_use, t.ttl, false);
                 let e = &s.entries[&key];
-                (key, e.version, e.times, e.saved())
+                // The entry can have a newer type than the session.
+                let image = match &e.data {
+                    Some(Data::Image(i)) => i.clone(),
+                    _ => image.clone(),
+                };
+                (key, e.version, e.times, e.saved(), image)
             });
-            let (key, version, times, saved) = held.ok_or(Fault::Io)?;
-            let fresh = saved && self.call(Some(key), |s| s.touch(&key, times.last_use))?;
-            if !fresh && !self.write(&key, version, times, &image.data)? {
+            let (key, version, times, saved, image) = held.ok_or(Fault::Io)?;
+            // After an error the write shows if the fault is only in this file.
+            let touch = |s: &mut dyn Store| s.touch(&key, times.last_use);
+            let fresh = saved && self.call(Some(key), touch).unwrap_or(false);
+            if !fresh && !self.write(&key, version, times, &image.payload())? {
                 return Err(Fault::Io);
             }
             self.serve_reads();
@@ -1354,14 +1609,20 @@ impl Disk {
             };
             shared.with(same).unwrap_or(false)
         };
+        self.writing = Some(version);
         let out = self.call(Some(*key), |s| s.write(key, t, data, &wanted));
+        self.writing = None;
         let (file, allocated) = match out {
             Ok(Written::Dropped) => return Ok(false),
             Ok(Written::Saved { allocated }) => (version, allocated),
             Err(_) => (UNKNOWN, data.len() as u64),
         };
-        self.with(|s| {
+        let images = &self.images;
+        let whole = self.with(|s| {
             s.refill = true;
+            // An image can go during the save: then save the session again.
+            let kept = |k: &Key| s.entries.get(k).is_some_and(|e| !e.dead && e.on_disk());
+            let whole = key.kind == Kind::Image || images.iter().all(kept);
             if out.is_ok() {
                 s.stats.writes += 1;
                 s.stats.written += data.len() as u64;
@@ -1372,15 +1633,18 @@ impl Disk {
                 ..Entry::new(version, t)
             });
             e.file = Some(File {
-                version: file,
+                version: if whole { file } else { UNKNOWN },
                 ttl: t.ttl,
                 allocated,
+                seen: true,
+                touch: t.last_use > e.times.last_use,
             });
             if e.version == version && out.is_ok() {
                 e.retry = None;
             }
+            whole
         });
-        out.map(|_| true)
+        out.map(|_| whole)
     }
     /// Evict for a file of `need` bytes. `Full`: it does not fit (C1).
     fn make_room(&mut self, need: u64) -> Result<(), Fault> {
@@ -1413,27 +1677,52 @@ impl Disk {
                     return Err(Fault::Full);
                 }
             }
-            let (shared, job) = (self.shared.clone(), self.job);
-            let keys = self.with(|s| {
-                let mut keys =
-                    s.victims(&lock(&shared.active), |e| e.file.is_some() && !e.shared());
-                let mut size = 0;
+            let (shared, job, images) = (self.shared.clone(), self.job, &self.images);
+            let (keys, newer) = self.with(|s| {
+                let active = lock(&shared.active);
+                let mut keep = images.clone();
+                keep.extend(job);
+                for k in active.iter() {
+                    if let Some(Data::Session(h)) = s.entries.get(k).and_then(|e| e.data.as_ref()) {
+                        let all = h.iter().flat_map(|m| &m.images);
+                        keep.extend(all.map(|(_, i)| Key {
+                            kind: Kind::Image,
+                            id: i.id,
+                            ..*k
+                        }));
+                    }
+                }
+                // Only for a more recent entry. Else two entries that do not
+                // fit together push each other out again and again.
+                let age = |e: &Entry| (e.times.last_use, e.version);
+                let limit = job.map(|k| s.entries.get(&k).map(age).unwrap_or_default());
+                let (now, mut size, mut newer) = (s.now(), 0, false);
+                let mut keys = s.victims(&active, |e| e.file.is_some());
                 keys.retain(|k| {
-                    let more = Some(*k) != job && size < over.max(short);
-                    size += if more {
-                        s.entries[k].file.as_ref().map_or(0, |f| f.allocated)
-                    } else {
-                        0
-                    };
-                    more
+                    let e = &s.entries[k];
+                    if keep.contains(k) || size >= over.max(short) {
+                        return false;
+                    }
+                    if !e.expired(now) && limit.is_some_and(|l| age(e) >= l) {
+                        newer = true;
+                        return false;
+                    }
+                    size += e.file.as_ref().map_or(0, |f| f.allocated);
+                    true
                 });
                 keys.truncate(BATCH);
                 s.stats.evictions += keys.len() as u64;
-                keys.iter().for_each(|k| s.kill(k));
-                keys
+                for k in &keys {
+                    match s.entries.get_mut(k) {
+                        // Only the file goes. RAM still serves the entry.
+                        Some(e) if e.data.is_some() => e.back_off(),
+                        _ => s.kill(k),
+                    }
+                }
+                (keys, newer)
             });
             if keys.is_empty() {
-                if short > 0 {
+                if short > 0 && !newer {
                     self.degrade("full");
                 }
                 return Err(Fault::Full);
@@ -1450,7 +1739,11 @@ impl Disk {
 
     /// One batch of the scan. True: more work can follow.
     fn scan(&mut self) -> bool {
+        let again = self.again.is_some_and(|(at, _)| Instant::now() >= at);
         let work = self.with(|s| {
+            if again && s.scans == 0 {
+                s.scans = 1;
+            }
             let on = s.scans > 0 && s.fault.is_none_or(|f| f == "full");
             s.mid_scan |= on;
             on.then(|| (s.now(), s.ttl[0].max(s.ttl[1])))
@@ -1460,22 +1753,41 @@ impl Disk {
         };
         match self.call(None, |s| s.scan(now, max_ttl)) {
             Ok((files, done)) => {
+                let partial = done && std::mem::take(&mut self.skipped) > 0;
                 let last = self.with(|s| {
                     s.refill = true;
                     files.iter().for_each(|f| s.found(f));
                     if done {
                         s.mid_scan = false;
                         s.scans -= 1;
+                        s.partial = partial;
+                    }
+                    if s.scans == 0 {
+                        s.confirm();
                     }
                     s.scans == 0
                 });
                 if last {
+                    let delay = self
+                        .again
+                        .map_or(RETRY_MIN, |(_, d)| (d * 2).min(RETRY_MAX));
+                    self.again = partial.then(|| (Instant::now() + delay, delay));
                     let _ = self.make_room(0);
                 }
             }
             Err(f) => {
-                self.with(|s| s.rescan());
-                self.degrade(word(f));
+                // The engine continues without the directory that failed. The
+                // limit is for a root that nobody can list.
+                self.skipped += 1;
+                let store = match f {
+                    Fault::Io if self.skipped < 100 => self.call(None, |s| s.probe()),
+                    _ => Err(f),
+                };
+                if let Err(f) = store {
+                    self.skipped = 0;
+                    self.with(|s| s.rescan());
+                    self.degrade(word(f));
+                }
             }
         }
         true
@@ -1528,7 +1840,12 @@ impl Disk {
         };
         self.with(|s| match data {
             // Not readable, or an image is gone: the session is useless.
-            None => s.kill(key),
+            None => {
+                // A turn can have stored a newer session during the read.
+                if s.entries.get(key).is_some_and(|e| e.data.is_none()) {
+                    s.kill(key)
+                }
+            }
             Some(_)
                 if s.entries
                     .get(key)
@@ -1585,16 +1902,11 @@ impl Disk {
 
 // ---- The connection to the disk engine ----
 
-/// The only place that names a disk engine. It runs on the disk thread, also
-/// with disk off, because a store can still wait for its deletion (C3).
+/// The only place that names a disk engine.
 pub fn open_store(cfg: &CacheConfig) -> Open {
     let cfg = cfg.clone();
     Box::new(move || {
         let on = cfg.layers.iter().any(|l| l == "disk");
-        let path = on.then_some(cfg.disk_path.as_path());
-        if stores::delete_unused(&cfg.home, path).is_err() {
-            log("cache deletion pending");
-        }
         on.then(|| Box::new(files::Files::new(&cfg.home, &cfg.disk_path)) as Box<dyn Store>)
     })
 }
@@ -1610,11 +1922,18 @@ pub mod fake {
         pub fault: Option<Fault>,
         /// Writes of these keys fail, but the probe passes.
         pub bad: HashSet<Key>,
+        /// A touch of these keys fails until the next write.
+        pub stuck: HashSet<Key>,
+        /// The directory of this tenant is not readable. As the engine does,
+        /// each scan reports it once and then continues without it.
+        pub blind: Option<Id>,
+        pub reported: bool,
         /// Each write waits here: before its check of `wanted`, or after it.
         pub hang: bool,
         pub hang_late: bool,
         pub waiting: usize,
         pub slow: Duration,
+        /// The next write panics.
         pub panic: bool,
         pub free: Option<u64>,
         pub calls: Vec<&'static str>,
@@ -1665,8 +1984,13 @@ pub mod fake {
     }
     impl Store for Fake {
         fn scan(&mut self, _: u64, _: u64) -> Result<(Vec<FileEntry>, bool), Fault> {
-            let c = self.enter("scan")?;
-            Ok((c.files.iter().map(|(k, f)| entry(k, f)).collect(), true))
+            let mut c = self.enter("scan")?;
+            c.reported = c.blind.is_some() && !c.reported;
+            if c.reported {
+                return Err(Fault::Io);
+            }
+            let seen = c.files.iter().filter(|(k, _)| c.blind != Some(k.tenant));
+            Ok((seen.map(|(k, f)| entry(k, f)).collect(), true))
         }
         fn read(&mut self, key: &Key) -> Result<Option<(FileEntry, Vec<u8>)>, Fault> {
             let c = self.enter("read")?;
@@ -1681,11 +2005,11 @@ pub mod fake {
         ) -> Result<Written, Fault> {
             self.wait(|c| c.hang);
             let on = {
-                let c = self.enter("write")?;
+                let mut c = self.enter("write")?;
                 if c.bad.contains(key) {
                     return Err(Fault::Io);
                 }
-                c.panic
+                std::mem::take(&mut c.panic)
             };
             assert!(!on, "test");
             if !wanted() {
@@ -1693,11 +2017,15 @@ pub mod fake {
             }
             self.wait(|c| c.hang_late);
             lock(&self.0).files.insert(*key, (times, payload.into()));
+            lock(&self.0).stuck.remove(key);
             let allocated = payload.len() as u64;
             Ok(Written::Saved { allocated })
         }
         fn touch(&mut self, key: &Key, last_use: u64) -> Result<bool, Fault> {
             let mut c = self.enter("touch")?;
+            if c.stuck.contains(key) {
+                return Err(Fault::Io);
+            }
             let file = c.files.get_mut(key);
             Ok(file.map(|f| f.0.last_use = last_use).is_some())
         }
@@ -1715,5 +2043,442 @@ pub mod fake {
         fn probe(&mut self) -> Result<(), Fault> {
             self.enter("probe").map(|_| ())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fake::Fake, *};
+    use crate::home::test_home;
+
+    fn config(name: &str, layers: &str) -> Config {
+        let layers = layers.to_string();
+        let env = |k: &str| (k == "CACHE_LAYERS").then(|| layers.clone());
+        crate::config::load_config(&test_home(name), &env)
+            .unwrap()
+            .0
+    }
+    /// A cache on a fake disk with a limit of `max` bytes.
+    fn cache(fake: &Fake, max: u64) -> Cache {
+        let mut cfg = config("none", "ram,disk");
+        cfg.cache.home = Default::default();
+        cfg.cache.disk.max_bytes = max;
+        let fake = fake.clone();
+        Cache::start(&cfg, Box::new(|| Some(Box::new(fake)))).unwrap()
+    }
+    fn image(n: u8, len: usize) -> Arc<Image> {
+        Image::new(STANDARD.encode(vec![n; len]), "image/png").unwrap()
+    }
+    /// One message with these images, each in its own buffer.
+    fn message(text: &str, images: &[&Arc<Image>]) -> Arc<Msg> {
+        let part = |i: &&Arc<Image>| json!({"type": "image_ref", "sha256": hex::encode(i.id)});
+        let media = images
+            .iter()
+            .map(|i| (i.id, ("image/png".into(), (*i).clone())));
+        let parts: Vec<_> = images.iter().map(part).chain([json!(text)]).collect();
+        Msg::new(json!({"content": parts}), &media.collect(), &|i| i).unwrap()
+    }
+    async fn begin(c: &Cache, tenant: &str, sid: &str) -> Turn {
+        let ttl = [Duration::from_secs(86400); 2];
+        c.begin(tenant, sid, true, HashSet::new(), ttl).await
+    }
+    /// Add a message to a session. The result is (stored, durable).
+    async fn save(c: &Cache, sid: &str, m: Arc<Msg>) -> (bool, bool) {
+        let mut turn = begin(c, "t", sid).await;
+        let mut history = turn.history.take().unwrap_or_default();
+        history.push(m);
+        c.commit(turn, history, vec![]).await
+    }
+    async fn length(c: &Cache, tenant: &str, sid: &str) -> Option<usize> {
+        begin(c, tenant, sid).await.history.map(|h| h.len())
+    }
+    fn sid(id: &str) -> Key {
+        key("t", Kind::Session, id.as_bytes())
+    }
+    fn iid(i: &Image) -> Key {
+        Key {
+            kind: Kind::Image,
+            id: i.id,
+            ..sid("")
+        }
+    }
+    async fn until(what: &str, f: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timeout: {what}");
+    }
+    async fn healthy(c: &Cache) {
+        let ok =
+            || c.report(0).starts_with("restart_safe=yes") && !c.report(0).contains("scan=running");
+        until("healthy", ok).await;
+    }
+
+    /// C2: an active turn does not extend the life of the stored data.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn c2_expiry_during_an_active_turn() {
+        let fake = Fake::default();
+        let c = cache(&fake, 1 << 30);
+        let i = image(1, 9);
+        assert_eq!(save(&c, "s", message("one", &[&i])).await, (true, true));
+        let mut turn = begin(&c, "t", "s").await;
+        c.advance(86401);
+        until("deleted", || fake.0.lock().unwrap().files.is_empty()).await;
+        assert!(c.0.state.lock().unwrap().entries.is_empty());
+        // The turn owns its copy, so its commit stores all of it again.
+        let mut history = turn.history.take().unwrap();
+        history.push(message("two", &[]));
+        assert_eq!(c.commit(turn, history, vec![]).await, (true, true));
+        assert!(fake.has(&sid("s")) && fake.has(&iid(&i)));
+        assert_eq!(length(&c, "t", "s").await, Some(2));
+    }
+
+    /// C3: the deletion of a store that is not in use continues in this run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn c3_unused_store_is_deleted_later() {
+        for layers in ["ram", "ram,disk"] {
+            let mut cfg = config(&format!("unused-{}", layers.len()), layers);
+            let home = cfg.cache.home.clone();
+            crate::home::init_home(&home).unwrap();
+            let old = home.join("old");
+            let times = Times {
+                created: 1,
+                last_use: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                ttl: 86400,
+            };
+            let mut files = files::Files::new(&home, &old);
+            files
+                .write(&sid("s"), times, b"plaintext", &|| true)
+                .unwrap();
+            drop(files);
+            let held = fs::File::open(old.join("LOCK")).unwrap();
+            held.try_lock().unwrap();
+            cfg.cache.disk.max_bytes = 1 << 30;
+            cfg.cache.min_free_bytes = 1;
+            let c = Cache::start(&cfg, open_store(&cfg.cache)).unwrap();
+            let disk = layers != "ram";
+            assert_eq!(save(&c, "new", message("x", &[])).await, (true, disk));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(old.exists());
+            drop(held);
+            until("deletion", || !old.exists()).await;
+            assert_eq!(save(&c, "new", message("x", &[])).await, (true, disk));
+            drop(c);
+            fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    /// T3: a resume during the deletion job waits a short time, not 3 s.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t3_resume_during_the_deletion_job() {
+        for (slow, found) in [(200, true), (2500, false)] {
+            let fake = Fake::default();
+            let first = cache(&fake, 1 << 30);
+            save(&first, "s", message("x", &[])).await;
+            drop(first);
+            let mut cfg = config(&format!("window-{slow}"), "ram,disk");
+            let home = cfg.cache.home.clone();
+            crate::home::init_home(&home).unwrap();
+            cfg.cache.min_free_bytes = 1;
+            fake.set(|f| f.slow = Duration::from_millis(100));
+            let store = fake.clone();
+            let c = Cache::start(&cfg, Box::new(|| Some(Box::new(store)))).unwrap();
+            lock(&c.0.state).slow_deletion = Duration::from_millis(slow);
+            until("scan", || c.report(0).contains("disk=ok scan=done")).await;
+            fake.set(|f| f.slow = Duration::ZERO);
+            let deleting = || {
+                lock(&c.0.state)
+                    .call
+                    .is_some_and(|c| c.elapsed() > DISK_WAIT / 2)
+            };
+            until("deletion", deleting).await;
+            let start = Instant::now();
+            assert_eq!(length(&c, "t", "s").await.is_some(), found);
+            assert!(start.elapsed() < Duration::from_secs(1));
+            drop(c);
+            fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    /// S2: an image that cannot be touched is written again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn s2_touch_error_writes_the_image_again() {
+        let fake = Fake::default();
+        let c = cache(&fake, 1 << 30);
+        let i = image(1, 9);
+        save(&c, "s", message("one", &[&i])).await;
+        fake.set(|c| c.stuck.extend([iid(&i)]));
+        assert_eq!(save(&c, "s", message("two", &[])).await, (true, true));
+        assert!(fake.0.lock().unwrap().stuck.is_empty());
+    }
+
+    /// S2: the save of a session does not evict its own images.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn s2_eviction_keeps_the_images_of_the_job() {
+        let fake = Fake::default();
+        let c = cache(&fake, 1900);
+        save(&c, "a", message("a", &[&image(1, 750)])).await;
+        let turn = begin(&c, "t", "a").await;
+        c.commit(turn, vec![message("a", &[])], vec![]).await;
+        // The same image in another buffer, and one that does not fit.
+        let two = image(2, 750);
+        let b = message("b", &[&image(1, 750), &two]);
+        assert_eq!(save(&c, "b", b).await, (true, false));
+        assert!(!fake.has(&sid("b")));
+        assert_eq!(length(&c, "t", "b").await, Some(1));
+    }
+
+    /// C1: the disk limit removes a file, not the RAM copy. The older entry
+    /// does not push the newer one out again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn c1_disk_eviction_keeps_the_ram_copy() {
+        let fake = Fake::default();
+        let c = cache(&fake, 950);
+        save(&c, "a", message("one", &[])).await;
+        fake.set(|f| f.bad.extend([sid("a")]));
+        assert_eq!(save(&c, "a", message("two", &[])).await, (true, false));
+        c.advance(1);
+        let big = message(&"b".repeat(900), &[]);
+        assert_eq!(save(&c, "b", big).await, (true, true));
+        assert!(!fake.has(&sid("a")));
+        assert_eq!(length(&c, "t", "a").await, Some(2));
+        fake.set(|f| f.bad.clear());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(fake.has(&sid("b")) && !fake.has(&sid("a")));
+        assert!(c.report(0).contains("disk=ok"));
+        // With a new turn it is the newer one.
+        assert_eq!(save(&c, "a", message("three", &[])).await, (true, true));
+        assert_eq!(length(&c, "t", "b").await, Some(1));
+    }
+
+    /// C1: the images of an idle session in RAM do not block the disk.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn c1_disk_eviction_of_images_in_ram() {
+        let fake = Fake::default();
+        let c = cache(&fake, 1900);
+        let a = message("a", &[&image(1, 750)]);
+        assert_eq!(save(&c, "a", a).await, (true, true));
+        c.advance(1);
+        assert_eq!(
+            save(&c, "b", message("b", &[&image(2, 750)])).await,
+            (true, true)
+        );
+        assert!(!fake.has(&sid("a")) && !fake.has(&iid(&image(1, 750))));
+        assert_eq!(length(&c, "t", "a").await, Some(1));
+    }
+
+    /// T4: one tenant directory that is not readable stops nobody else.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t4_unreadable_tenant() {
+        let fake = Fake::default();
+        let c = cache(&fake, 1 << 30);
+        save(&c, "s", message("x", &[])).await;
+        let turn = begin(&c, "other", "s").await;
+        c.commit(turn, vec![message("x", &[])], vec![]).await;
+        drop(c);
+        fake.set(|f| f.blind = Some(sid("").tenant));
+        let c = cache(&fake, 1 << 30);
+        healthy(&c).await;
+        assert!(!c.contains(&sid("s")) && c.report(0).contains("scan=partial"));
+        assert_eq!(length(&c, "other", "s").await, Some(1));
+        assert_eq!(save(&c, "new", message("x", &[])).await, (true, true));
+        fake.set(|f| f.blind = None);
+        until("retry", || c.contains(&sid("s"))).await;
+        until("complete", || c.report(0).contains("scan=done")).await;
+    }
+
+    /// T5: after a fault only the scan proves that a file exists.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t5_recovery_checks_the_files() {
+        for lost in [true, false] {
+            let fake = Fake::default();
+            let c = cache(&fake, 1 << 30);
+            save(&c, "a", message("a", &[&image(1, 9)])).await;
+            healthy(&c).await;
+            fake.set(|f| f.fault = Some(Fault::Io));
+            assert_eq!(save(&c, "b", message("b", &[])).await, (true, false));
+            until("fault", || c.report(0).contains("disk=io_error")).await;
+            fake.set(|f| {
+                f.fault = None;
+                f.calls.clear();
+                if lost {
+                    f.files.clear();
+                }
+            });
+            healthy(&c).await;
+            assert_eq!((fake.count(Kind::Session), fake.count(Kind::Image)), (2, 1));
+            // Files that are still there are not written again.
+            let f = fake.0.lock().unwrap();
+            let writes = f.calls.iter().filter(|n| **n == "write").count();
+            assert_eq!(writes, if lost { 3 } else { 1 });
+        }
+    }
+
+    /// S2: parallel uploads of one image end in one buffer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn s2_parallel_uploads_share_one_buffer() {
+        let c = cache(&Fake::default(), 1 << 30);
+        for id in ["a", "b"] {
+            save(&c, id, message(id, &[&image(1, 9)])).await;
+        }
+        let (a, b) = (begin(&c, "t", "a").await, begin(&c, "t", "b").await);
+        let image = |t: &Turn| t.history.as_ref().unwrap()[0].images[0].1.clone();
+        assert!(Arc::ptr_eq(&image(&a), &image(&b)));
+    }
+
+    /// S4: a late read of an old file does not touch the newer RAM copy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn s4_late_bad_read_keeps_the_newer_session() {
+        let fake = Fake::default();
+        let c = cache(&fake, 1 << 30);
+        let i = image(1, 9);
+        save(&c, "s", message("one", &[&i])).await;
+        c.forget();
+        fake.set(|f| {
+            f.files.remove(&iid(&i));
+            f.slow = Duration::from_millis(3600);
+        });
+        let mut turn = begin(&c, "t", "s").await;
+        assert!(turn.history.take().is_none());
+        fake.set(|f| f.slow = Duration::ZERO);
+        let new = vec![message("new", &[]), message("new", &[])];
+        assert!(c.commit(turn, new, vec![]).await.0);
+        healthy(&c).await;
+        assert_eq!(length(&c, "t", "s").await, Some(2));
+        c.forget();
+        assert_eq!(length(&c, "t", "s").await, Some(2));
+    }
+
+    /// T6: a panic in the write of an old version keeps the newer one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t6_panic_keeps_the_newer_version() {
+        let fake = Fake::default();
+        let c = cache(&fake, 1 << 30);
+        healthy(&c).await;
+        fake.set(|f| (f.hang, f.panic) = (true, true));
+        for n in ["one", "two"] {
+            assert_eq!(save(&c, "s", message(n, &[])).await, (true, false));
+        }
+        fake.set(|f| f.hang = false);
+        until("panic", || !c.report(0).contains("panics=0")).await;
+        healthy(&c).await;
+        assert_eq!(length(&c, "t", "s").await, Some(2));
+    }
+
+    /// C2: a clock that was ahead does not extend the life of an entry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn c2_clock_was_ahead() {
+        for forget in [false, true] {
+            let fake = Fake::default();
+            let c = cache(&fake, 1 << 30);
+            lock(&c.0.state).skew = 400 * 86400;
+            save(&c, "s", message("x", &[&image(1, 9)])).await;
+            if forget {
+                c.forget();
+            }
+            lock(&c.0.state).skew = 0;
+            c.advance(0);
+            let now = lock(&c.0.state).now();
+            let good = || {
+                fake.0
+                    .lock()
+                    .unwrap()
+                    .files
+                    .values()
+                    .all(|f| f.0.last_use <= now + 1)
+            };
+            until("file time", good).await;
+            assert_eq!(length(&c, "t", "s").await, Some(1));
+            c.advance(86402);
+            until("expired", || fake.0.lock().unwrap().files.is_empty()).await;
+            assert!(lock(&c.0.state).entries.is_empty());
+        }
+    }
+
+    /// C1: loads from disk obey the RAM limit, but a turn gets all it needs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn c1_loads_obey_the_ram_limit() {
+        let fake = Fake::default();
+        let c = cache(&fake, 1 << 30);
+        for n in 0..6 {
+            save(&c, &n.to_string(), message("x", &[&image(n, 3000)])).await;
+        }
+        c.forget();
+        lock(&c.0.state).max_ram = 10_000;
+        for n in 0..6 {
+            assert_eq!(length(&c, "t", &n.to_string()).await, Some(1));
+            assert!(lock(&c.0.state).ram <= 10_000);
+        }
+        c.forget();
+        let refs = (0..6).map(|n| image(n, 3000).id).collect();
+        let ttl = [Duration::from_secs(86400); 2];
+        let turn = c.begin("t", "new", false, refs, ttl).await;
+        assert_eq!(turn.media.len(), 6);
+        drop(turn);
+        c.0.sweep();
+        assert!(lock(&c.0.state).ram <= 10_000);
+    }
+
+    /// O4: the disk is not ok before the first probe.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn o4_report_before_the_store_is_open() {
+        let fake = Fake::default();
+        fake.set(|f| f.slow = Duration::from_millis(300));
+        let c = cache(&fake, 1 << 30);
+        let report = c.report(0);
+        assert!(report.contains("disk=opening"), "{report}");
+        assert!(
+            report.starts_with("restart_safe=no reason=opening"),
+            "{report}"
+        );
+        until("open", || c.report(0).contains("disk=ok")).await;
+        // With RAM only a stop loses the sessions, but no save failed.
+        let c = Cache::start(&config("none", "ram"), Box::new(|| None)).unwrap();
+        save(&c, "s", message("x", &[])).await;
+        assert!(c.report(0).contains("disk=off"));
+        assert_eq!(c.flush(Duration::ZERO).await, (0, 0));
+    }
+
+    /// P1: the last upload gives the default type of an image.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p1_new_upload_replaces_the_type() {
+        let fake = Fake::default();
+        let c = cache(&fake, 1 << 30);
+        let i = image(1, 9);
+        let refs = || HashSet::from([i.id]);
+        let ttl = [Duration::from_secs(86400); 2];
+        save(&c, "old", message("x", &[&i])).await;
+        for (kind, forget) in [("image/webp", false), ("image/gif", true)] {
+            if forget {
+                c.forget();
+            }
+            let turn = begin(&c, "t", "s").await;
+            let new = Image::new(STANDARD.encode([1; 9]), kind).unwrap();
+            let new = c.intern(&turn, new);
+            let done = c.commit(turn, vec![message("x", &[&new])], vec![new]).await;
+            assert_eq!(done, (true, true));
+            // A session with the older buffer does not bring its type back.
+            assert_eq!(save(&c, "old", message("y", &[])).await, (true, true));
+            for c in [&c, &cache(&fake, 1 << 30)] {
+                let turn = c.begin("t", "new", false, refs(), ttl).await;
+                assert_eq!(turn.media[&i.id].0, kind);
+            }
+        }
+    }
+
+    /// P1: an empty type or an absent type is the same.
+    #[test]
+    fn p1_empty_media_type() {
+        let i = image(1, 9);
+        let part = json!({"type": "image_ref", "sha256": hex::encode(i.id), "media_type": ""});
+        let media = Media::from([(i.id, ("image/png".into(), i))]);
+        let m = Msg::new(json!({"content": [part]}), &media, &|i| i).unwrap();
+        assert!(String::from_utf8_lossy(&m.text).contains("data:image/png;base64,"));
     }
 }
