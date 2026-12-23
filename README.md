@@ -1,28 +1,24 @@
 # minimal-agent-delta-proxy
 
-`minimal-agent-delta-proxy` is a speed-up and cache layer between LLM clients and LLM providers. A client sends only what is new in a turn: new messages, and each image or file one time. The proxy keeps the conversation and the media in a tenant-scoped, two-tier cache (RAM, then disk). It rebuilds the full request in the wire format of the selected provider and streams the answer back in the wire format of the client. Input protocols and output protocols are separate adapters around one protocol-neutral conversation model. So a new client protocol (OpenAI Responses, Anthropic Messages, Gemini, plain OpenAI chat with server-side diffing) or a new provider is one adapter, not a new proxy.
+`minimal-agent-delta-proxy` is a speed-up and cache layer between LLM clients and LLM providers. A client sends only what is new in a turn: new messages, and each image one time. The proxy keeps the conversation and the images in a tenant-scoped cache in RAM, with an optional copy on disk. It rebuilds the full request in the wire format of the selected provider and streams the answer back in the wire format of the client. Input protocols and output protocols are separate adapters around one protocol-neutral conversation model. So a new client protocol (OpenAI Responses, Anthropic Messages, Gemini, plain OpenAI chat with server-side diffing) or a new provider is one adapter, not a new proxy.
 
 Today it supports one pair: minimal-agent delta envelope in, OpenAI chat completions out. The adapter split is planned. See [Cache privacy and upgrades](#cache-privacy-and-upgrades) before installation.
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, wire envelope schema, lock ordering, eviction rules, and error codes.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the modules, the wire envelope and the error codes, and [`docs/HYBRID-CACHE.md`](docs/HYBRID-CACHE.md) for the cache rules.
 
 ## Quick install
 
 macOS (Apple silicon) and Linux (x64, arm64). No sudo. The installer installs the binary to `~/.local/bin`. It does not start a service and does not make or print a key.
 
-Today only nightly builds exist:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/gastonmorixe/minimal-agent-delta-proxy/main/install.sh | sh -s -- --channel nightly
-```
-
-Stable comes with v0.1.0. Then the plain command (no flag) works:
-
 ```sh
 curl -fsSL https://github.com/gastonmorixe/minimal-agent-delta-proxy/releases/latest/download/install.sh | sh
 ```
 
-Until then, the plain command exits with code 3 and the message `no stable release yet, use --channel nightly`. It does not fall back to a nightly.
+For the newest nightly build:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/gastonmorixe/minimal-agent-delta-proxy/main/install.sh | sh -s -- --channel nightly
+```
 
 Options (after `sh -s --`):
 
@@ -33,13 +29,14 @@ Options (after `sh -s --`):
 | `--prefix DIR` | Install dir. The default is `~/.local/bin`. |
 | `--uninstall` | Remove `delta-proxy` and `delta-proxy.old` from the prefix. Keys and config stay. |
 
-To read the script first: `curl -fsSLO <url>`, read `install.sh`, then `sh install.sh --channel nightly`.
+To read the script first: `curl -fsSLO <url>`, read `install.sh`, then `sh install.sh`.
 
 The script checks each tarball against `SHA256SUMS` and installs nothing on a mismatch. Run it again to upgrade. The previous binary stays as `delta-proxy.old`. Exit codes: 0 ok, 1 failed, 2 bad arguments, 3 no stable release yet, 4 no release or no build for this host, 5 dir not writable. Intel macOS has no build: use `cargo install --git https://github.com/gastonmorixe/minimal-agent-delta-proxy`.
 
 Next steps after the install:
 
-1. Make a key with `openssl rand -hex 32`. Put it in `~/.minimal-agent/delta-proxy/keys/proxy-keys.jsonc` with mode `600`:
+1. Optional: to keep sessions over a restart, select the disk layer in `~/.minimal-agent/delta-proxy/config.jsonc`. It stores plaintext, so read [Cache privacy and upgrades](#cache-privacy-and-upgrades) first. The default is RAM only.
+2. Make a key with `openssl rand -hex 32`. Put it in `~/.minimal-agent/delta-proxy/keys/proxy-keys.jsonc` with mode `600`:
 
    ```jsonc
    {
@@ -49,8 +46,8 @@ Next steps after the install:
    }
    ```
 
-2. Run it in the foreground: `UPSTREAM_URL=https://api.openai.com/v1 delta-proxy`. It listens on `127.0.0.1:8787`.
-3. To run it as a launchd or systemd service, use [`deploy/deploy.sh`](deploy/deploy.sh). See "Run as a macOS LaunchAgent" and "Run as a Linux systemd service" below.
+3. Run it in the foreground: `UPSTREAM_URL=https://api.openai.com/v1 delta-proxy`. It listens on `127.0.0.1:8787`.
+4. To run it as a launchd or systemd service, use [`deploy/deploy.sh`](deploy/deploy.sh). See "Run as a macOS LaunchAgent" and "Run as a Linux systemd service" below.
 
 ## Live monitor
 
@@ -58,17 +55,29 @@ After you install the new binary and restart the service, run `delta-proxy monit
 
 The view updates each second. Press Space to pause or resume, or `q` to quit. Use `delta-proxy monitor --once` for a plain text snapshot.
 
-- Requests: authenticated chat traffic, live duration in milliseconds, and the last 64 results. Errors include cancellations and stream failures.
-- Cache: live sessions, images, other files, media bytes and limit, hits, misses, TTL removals and capacity evictions.
-- Saved: compares decompressed delta request bytes with rebuilt upstream JSON bytes for finished requests that reached reconstruction. This is not network traffic after compression. Negative values mean the envelope was larger.
+- **First line:** the version and commit of the running server (`-dirty`: built with uncommitted changes). If the monitor is a different build, it shows `reopen it`.
+- **`restart_safe`:** `yes` means that a restart now loses no session and stops no turn. `no` comes with a reason:
 
-Counters reset on restart. Snapshots exclude keys, prompts and file contents.
+  | Reason | Meaning |
+  | --- | --- |
+  | `ram_only` | The disk layer is off. |
+  | `saving` | Some entries are not on disk yet. |
+  | `active_turns` | Requests are in progress. |
+  | `full` | The disk has no space for unsaved entries. |
+  | `io_error`, `hung`, `missing`, `locked`, `foreign` | The disk layer has a fault. Turns continue in RAM, and the proxy tries the disk again by itself. |
+
+- **Requests:** requests with a valid key, up to 64 live ones and the last 64 results, with the duration in milliseconds. Errors include cancellations and stream failures.
+- **Cache:** state of the disk layer (`opening` until the store is open) and of the startup scan, sessions, images, RAM and disk bytes, hits, misses, evictions, expiries, file reads and writes, failures.
+- **Saved:** compares decompressed delta request bytes with rebuilt upstream bytes, for finished requests that reached reconstruction. This is not network traffic after compression. Negative values mean that the envelope was larger.
+
+Counters start again at each restart. Snapshots contain no keys, prompts or file contents.
 
 ## Endpoints
 
 | Method and Path | Behavior |
 | --- | --- |
-| `GET /healthz` | Health check returning `{"ok": true}`. |
+| `GET /healthz` | Health check returning `{"ok": true}`. No key. |
+| `GET /readyz` | 200 with an empty body, also when the disk layer has a fault. No key. |
 | `POST /v1/chat/completions` | Plain passthrough to the resolved upstream. Needs `X-Delta-Proxy-Key`. |
 | `POST /v1/delta/chat/completions` | Stateful delta envelope endpoint with SSE streaming and `delta.done` trailer. Needs `X-Delta-Proxy-Key`. |
 
@@ -78,29 +87,33 @@ Counters reset on restart. Snapshots exclude keys, prompts and file contents.
 
 | Path | Mode | Content |
 | --- | --- | --- |
-| `config.jsonc` | `0600` | Optional settings: `port`, `default_upstream_url`, `upstream_key`, `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `cache`, `media_cap_mb` (legacy), `upstream_idle_timeout_secs`, `upstream_total_timeout_secs`, `max_response_mb`, `upstream_allow_private_hosts`. |
+| `config.jsonc` | `0600` | Optional settings: `port`, `default_upstream_url`, `upstream_key`, `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `cache`, `media_cap_mb` (no effect), `upstream_idle_timeout_secs`, `upstream_total_timeout_secs`, `max_response_mb`, `upstream_allow_private_hosts`. |
 | `keys/proxy-keys.jsonc` | `0600` | Proxy keys: `{"keys": [{"name": "laptop", "key": "<hex>", "enabled": true}]}`. Make a key with `openssl rand -hex 32`. |
 | `logs/` | `0700` | The service (launchd or systemd) writes stdout and stderr here. |
+| `cache/`, `cache.stores` | `0700`, `0600` | The disk layer, and the list of its stores. |
+| `monitor.sock` | `0600` | The socket of the live monitor. |
 
 Files are JSONC (comments and trailing commas are allowed). At startup the proxy makes the missing dirs (`0700`), writes a commented template for each missing file (`0600`), and sets a group or world readable `config.jsonc` or key file to `0600` with a warning. Invalid JSONC stops the startup. Precedence: env var, then `config.jsonc`, then the built-in default.
 
 ## Cache privacy and upgrades
 
-The cache is in RAM. With the disk layer (hybrid), a copy is also on disk, so sessions survive a restart. Hybrid is on only when you select it, in `config.jsonc` or with `CACHE_LAYERS=ram,disk`:
+The cache is in RAM. With the disk layer (hybrid), a copy is also on disk, so saved sessions survive a restart. Hybrid is on only when you select it, in `config.jsonc` or with `CACHE_LAYERS=ram,disk`:
 
 ```json
 {"cache":{"layers":["ram","disk"]}}
 ```
 
-The template for a new, empty home selects it. An existing config without `cache.layers` stays RAM-only. For RAM only, set `["ram"]`. The environment of the service overrides the file. Restart the service after a change.
+Without `cache.layers` the cache is RAM only, also on a new install: the config template has the disk line only as a comment. A `cache` value that is not an object gives a warning and RAM only. The environment of the service overrides the file. Restart the service after a change.
 
 **The disk layer stores plaintext**: the messages of each session (prompts, replies, tool calls and results) and the images. It does not store proxy keys, provider keys or `Authorization` values. Tenants and sessions have hashed file names.
 
 - **Where:** `$DELTA_PROXY_HOME/cache`, or `cache.disk.path` (`CACHE_DISK_PATH`). Use a dedicated directory on a local disk. Directories have mode `0700` and files `0600`. Use disk encryption, and exclude the directory from backups.
 - **How long:** until `session_ttl_secs` or `media_ttl_secs` after the last use (24 h by default). An image stays as long as the longest session that uses it. A running proxy deletes expired files within about two minutes. While the proxy is stopped, nothing expires.
-- **How much:** `cache.disk.max_mib` (5120) at most, and `cache.disk.min_free_mib` (1024) stays free on the volume.
+- **Images:** each image is stored one time per tenant, in RAM and on disk.
+- **How much:** `cache.disk.max_mib` (5120) at most, and `cache.disk.min_free_mib` (1024) stays free on the volume. RAM has its own limit, `cache.ram.max_mib` (2048). Above a limit, the proxy removes expired entries first, then the least recently used.
+- **Faults:** a disk fault does not fail a turn. The worst result is one full resend.
 
-**Restart.** With hybrid, clients continue their sessions. With RAM only, or if a file is absent, each client sends its full history once. On a stop, the proxy waits up to 120 s for active turns, then up to 15 s to save. So the service files allow 150 s (`ExitTimeOut`, `TimeoutStopSec`). Update an older service file before you use hybrid.
+**Restart.** With hybrid, clients continue their sessions. With RAM only, or if a file is absent, each client sends its full history once. On SIGTERM or SIGINT, the proxy refuses new requests, waits up to 120 s for active turns, then up to 15 s to save. So the service files allow 150 s (`ExitTimeOut`, `TimeoutStopSec`). Update an older service file before you use hybrid. The last log line shows what was lost. With RAM only, that line counts all sessions as unsaved.
 
 **Turn hybrid off.** Set `["ram"]` and restart. The proxy deletes the store that it does not use any more. To be sure, stop the proxy and run `delta-proxy cache reset --confirm`.
 
@@ -123,6 +136,11 @@ Exit codes: `0` done, `1` failed or not complete, `2` wrong arguments.
 - Snapshots (APFS, Time Machine) and backups are not included. This is not a secure erase of the disk blocks.
 - If a directory is not a store of this version, the command deletes nothing there and tells you what to do.
 
+Two faults in `cache.stores`, the list of stores in the proxy home, need your help:
+
+- **The state stays `missing`, also after a reset.** This occurs if the proxy stops between recording a new store and creating its directory, and the volume of that path then changes. RAM continues to serve. Stop the proxy, remove the entry with that path and `"state": "creating"` from `cache.stores` (an empty list is `[]`), and start the proxy again.
+- **The list is damaged.** A reset keeps it as `cache.stores.bad`, deletes the store at the configured path and reports a failure. Check the paths in `cache.stores.bad`, because stores there can still hold plaintext. Delete those stores, remove the file and run the reset again. Until then, each purge and reset reports a failure.
+
 To stop the service on macOS, use `launchctl bootout user/$(id -u)/com.gaston.delta-proxy` (`kill` is not sufficient, launchd starts it again). On Linux, use `systemctl --user stop delta-proxy`.
 
 A tenant is one upstream URL with one client `Authorization` value. Purge reads its id from stdin: the SHA-256 of the URL, a newline and the value. Use the complete URL that the proxy calls, with a lowercase host and `/chat/completions`. For a client that sends no `Authorization`, press only Enter. In bash:
@@ -141,16 +159,21 @@ The value does not go into the shell history or a process argument. `Deleted fil
 | Name | Default | Meaning |
 | --- | --- | --- |
 | `DELTA_PROXY_HOME` | `$HOME/.minimal-agent/delta-proxy` | The home directory above. |
-| `DELTA_PROXY_KEY` | none | Comma-separated proxy keys, added to the keys of `keys/proxy-keys.jsonc`. With no enabled key, every request except `GET /healthz` gets 401. |
+| `DELTA_PROXY_KEY` | none | Comma-separated proxy keys, added to the keys of `keys/proxy-keys.jsonc`. With no enabled key, both `POST` endpoints give 401. |
 | `PORT` | `8787` | Listen port on `127.0.0.1`. |
 | `UPSTREAM_URL` | none (no built-in default) | Default upstream when a request has no `X-Delta-Upstream`. A base URL gets `/chat/completions` appended. With no default, a request without `X-Delta-Upstream` gets 400 `bad_upstream`. |
 | `UPSTREAM_KEY` | none | Upstream bearer token (empty is treated as unset). Used only when the client sends no `Authorization` and no `X-Delta-Upstream`. |
-| `MAX_BODY_MB` | `90` | Decompressed request body cap in MiB (after gzip decompression). It must fit a full resend of the longest session: a client resends the complete history after an eviction or a proxy restart. |
-| `SESSION_TTL_SECS` | `86400` | Idle session lifetime in seconds, and the maximum for `x-delta-session-ttl`. Active in-flight sessions are not evicted. |
-| `MEDIA_TTL_SECS` | `86400` | Media cache entry lifetime in seconds, and the maximum for `x-delta-media-ttl`. |
-| `MEDIA_CAP_MB` | unset | Legacy. `cache.ram.max_mib` (`CACHE_RAM_MAX_MIB`, 2048) limits all RAM of the cache. |
-| `UPSTREAM_IDLE_TIMEOUT_SECS` | `300` | Longest wait for the next upstream bytes (headers or a body chunk). 300 s leaves room for a reasoning model that sends nothing before its first token. A stall ends the delta stream with an SSE error event `upstream_timeout`, and nothing is committed. |
-| `UPSTREAM_TOTAL_TIMEOUT_SECS` | `900` | Longest time for one upstream request, from connect to the last byte, on the delta and the passthrough route. Same failure as the idle timeout. |
+| `MAX_BODY_MB` | `90` | Decompressed request body cap in MiB (after gzip decompression). It must fit a full resend of the longest session: a client can resend the complete history. The log has a warning when a session is above 75 % of it. |
+| `SESSION_TTL_SECS` | `86400` | Session lifetime in seconds after the last use, and the maximum for `x-delta-session-ttl`. A session with an active turn does not expire. |
+| `MEDIA_TTL_SECS` | `86400` | Image lifetime in seconds after the last use, and the maximum for `x-delta-media-ttl`. An image in a session stays at least as long as that session. |
+| `CACHE_LAYERS` | `ram` | `ram` or `ram,disk`. Config: `cache.layers`. |
+| `CACHE_RAM_MAX_MIB` | `2048` | Limit for all sessions and images in RAM. Config: `cache.ram.max_mib`. |
+| `CACHE_DISK_PATH` | `cache` | Directory of the disk layer, absolute or relative to the home. Config: `cache.disk.path`. |
+| `CACHE_DISK_MAX_MIB` | `5120` | Limit for the disk layer. Config: `cache.disk.max_mib`. |
+| `CACHE_DISK_MIN_FREE_MIB` | `1024` | Space that stays free on the volume. Config: `cache.disk.min_free_mib`. |
+| `MEDIA_CAP_MB` | unset | No effect since 0.2.0. Use `CACHE_RAM_MAX_MIB`. |
+| `UPSTREAM_IDLE_TIMEOUT_SECS` | `300` | Longest wait for the next upstream bytes (headers or a body chunk). 300 s leaves room for a reasoning model that sends nothing before its first token. See "Upstream limits" for the result. |
+| `UPSTREAM_TOTAL_TIMEOUT_SECS` | `900` | Longest time for one upstream request, from connect to the last byte, on the delta and the passthrough route. |
 | `MAX_RESPONSE_MB` | `64` | Cap on the bytes of one upstream reply on the delta route. Over the cap: SSE error event `upstream_too_large`, no commit. |
 | `UPSTREAM_ALLOW_PRIVATE_HOSTS` | empty | Comma list of exact hosts (`host` matches every port, `host:port` one port) that may be on a loopback, private, link-local or other blocked address (self-host). Every other host keeps the guard. See "Upstream address guard". The old `UPSTREAM_ALLOW_PRIVATE` refuses to start. |
 
@@ -158,12 +181,12 @@ The value does not go into the shell history or a process argument. `Deleted fil
 
 | Header | Direction | Default / Rule | Meaning |
 | --- | --- | --- | --- |
-| `X-Delta-Proxy-Key` | Request | Required, except `GET /healthz` | A proxy key. A missing or wrong key gets 401 `unauthorized`. |
+| `X-Delta-Proxy-Key` | Request | Required on both `POST` endpoints | A proxy key. A missing or wrong key gets 401 `unauthorized`. |
 | `X-Delta-Upstream` | Request | `UPSTREAM_URL` | Upstream for this request, `http` or `https` only. A base URL (`https://api.openai.com/v1`) gets `/chat/completions` appended. Invalid, absent with no default, or on a blocked address: 400 `bad_upstream`. |
 | `Authorization` | Request | Optional | Forwarded to upstream unchanged. With no client `Authorization` and no `X-Delta-Upstream`, the proxy sends `UPSTREAM_KEY`. |
 | `Content-Encoding` | Request | Optional (`gzip`) | Gzip-encoded bodies decompress automatically before body limit checks. |
 | `x-delta-session-ttl` | Request | `SESSION_TTL_SECS` | Idle lifetime in seconds of the session of this request only, clamped to 60 s .. `SESSION_TTL_SECS`. It never changes the lifetime of another session. |
-| `x-delta-media-ttl` | Request | `MEDIA_TTL_SECS` | Lifetime in seconds of the media entries that this request writes or uses, clamped to 60 s .. `MEDIA_TTL_SECS`. |
+| `x-delta-media-ttl` | Request | `MEDIA_TTL_SECS` | Lifetime in seconds of the images in this request and its session, clamped to 60 s .. `MEDIA_TTL_SECS`. It can extend the lifetime of an image but not shorten it. |
 | `x-delta-proxy` | Response | `1` | Added to streaming responses from passthrough and delta routes. |
 
 ## Upstream address guard
@@ -177,13 +200,17 @@ The proxy works with any provider endpoint and credential, so it has no host all
 | Tool calls in one assistant message (`tool_calls[].index`) | 128 | SSE error event `upstream_error`, no commit |
 | One upstream SSE line | 1 MiB | SSE error event `upstream_too_large`, no commit |
 | One upstream reply (delta route) | `MAX_RESPONSE_MB` | SSE error event `upstream_too_large`, no commit |
-| Idle time between upstream bytes | `UPSTREAM_IDLE_TIMEOUT_SECS` (300 s) | SSE error event `upstream_timeout`, no commit |
-| One upstream request (delta and passthrough) | `UPSTREAM_TOTAL_TIMEOUT_SECS` (900 s) | SSE error event `upstream_timeout`, no commit |
+| Idle time between upstream bytes | `UPSTREAM_IDLE_TIMEOUT_SECS` (300 s) | `upstream_timeout`, no commit |
+| One upstream request | `UPSTREAM_TOTAL_TIMEOUT_SECS` (900 s) | `upstream_timeout`, no commit |
 | Non-2xx upstream body read | 64 KiB, 5 s | the rest is dropped, fixed `upstream_error` JSON |
 
-A delta reply is complete only when the upstream sent `data: [DONE]` or a `finish_reason`. An upstream error event, or a stream that ends without one of these, fails the turn with `upstream_error`.
+`upstream_timeout` is a 504 before the reply headers, and an SSE error event after them. The passthrough route has no SSE error events: there the stream breaks.
 
-A delta stream that fails sends one `data: {"error": {"code": "...", "message": "upstream stream failed"}}` event, then ends with a transport error and no `delta.done`. The session keeps its last committed turn and is not in flight.
+A delta reply is complete when the upstream sent `data: [DONE]` or a `finish_reason`. An upstream error event before that, or a stream that ends without one of these, fails the turn with `upstream_error`. After that point, a limit, a timeout or an error event only ends the stream, and the turn is committed.
+
+A delta stream that fails sends one `data: {"error": {"code": "...", "message": "upstream stream failed"}}` event, then ends with a transport error and no `delta.done`. The session keeps its last committed turn, and the client can retry at once.
+
+A second request for a session with an active turn waits up to 10 s. Then the proxy serves it from the last committed turn, but does not store the result: `delta.done` has `prefix_len` 0, and the client sends its full history on the next turn.
 
 ## Build and Run
 
@@ -259,7 +286,7 @@ curl -s http://127.0.0.1:8787/healthz
 | `ProcessType` | `Interactive` | Without it, launchd runs the job at scheduler priority 20. With it, the priority is 31, the same as a process started from a shell. |
 | `Umask` | `63` (octal `077`) | launchd makes the log file with this umask, so the log is `0600`. `deploy.sh` also runs `chmod 600` on an older log. |
 
-1. To restart after a new build: `launchctl kickstart -k user/$(id -u)/com.gaston.delta-proxy`.
+1. To restart after a new build (active turns finish first): `launchctl kickstart -k user/$(id -u)/com.gaston.delta-proxy`.
 2. To change the plist: `launchctl bootout user/$(id -u)/com.gaston.delta-proxy`, wait until `launchctl print` does not find the service (up to 150 s), edit, then `launchctl bootstrap` again. To change the binary path, set the complete `ProgramArguments` array: `plutil -replace ProgramArguments.0` inserts an element and keeps the old one.
 3. To check the priority: `ps -o pid,nice,pri,command -p $(pgrep -f target/release/delta-proxy)`. Expect `NI 0` and `PRI 31`.
 4. Stop a manual `nohup` copy before the bootstrap. Two copies cannot both listen on the port.
