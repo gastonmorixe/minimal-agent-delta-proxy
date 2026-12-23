@@ -1681,7 +1681,6 @@ impl Disk {
             shared.with(same).unwrap_or(false)
         };
         self.writing = Some(version);
-        self.writing = Some(version);
         let out = self.call(Some(*key), |s| match &sum {
             Some(sum) => s.write_sum(key, t, data, sum, &wanted),
             None => s.write(key, t, data, &wanted),
