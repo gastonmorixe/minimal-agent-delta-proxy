@@ -328,7 +328,7 @@ fn parse_file(tenant: [u8; 32], name: &str) -> Option<(Key, bool)> {
     Some((Key { tenant, kind, id }, base != name))
 }
 
-fn encode(key: &Key, times: &Times, payload: &[u8]) -> [u8; HEADER] {
+fn encode(key: &Key, times: &Times, payload: &[u8], sum: &[u8; 32]) -> [u8; HEADER] {
     let mut h = [0; HEADER];
     h[..8].copy_from_slice(MAGIC);
     h[8..12].copy_from_slice(&VERSION.to_le_bytes());
@@ -338,7 +338,7 @@ fn encode(key: &Key, times: &Times, payload: &[u8]) -> [u8; HEADER] {
     h[80..88].copy_from_slice(&times.created.to_le_bytes());
     h[88..96].copy_from_slice(&times.ttl.to_le_bytes());
     h[96..104].copy_from_slice(&(payload.len() as u64).to_le_bytes());
-    h[104..136].copy_from_slice(&Sha256::digest(payload));
+    h[104..136].copy_from_slice(sum);
     let sum = Sha256::digest(&h[..SUM_AT]);
     h[SUM_AT..].copy_from_slice(&sum);
     h
@@ -657,6 +657,7 @@ impl Files {
         key: &Key,
         times: Times,
         payload: &[u8],
+        sum: &[u8; 32],
         wanted: &dyn Fn() -> bool,
     ) -> io::Result<Written> {
         let dir = self.dir.as_ref().ok_or(ErrorKind::NotFound)?;
@@ -668,7 +669,7 @@ impl Files {
         let (tmp, to) = (dir.file(key, true), dir.file(key, false));
         let free = stat(&to)?.is_none_or(|m| m.is_file());
         ensure(free, ErrorKind::PermissionDenied)?;
-        let header = encode(key, &times, payload);
+        let header = encode(key, &times, payload, sum);
         let parts: [&[u8]; 2] = [&header, payload];
         let Some(allocated) = publish("data", &tmp, &to, &parts, Some(times.last_use), wanted)?
         else {
@@ -799,18 +800,19 @@ impl Store for Files {
         Ok(None)
     }
 
-    fn write(
+    fn write_sum(
         &mut self,
         key: &Key,
         times: Times,
         payload: &[u8],
+        sum: &[u8; 32],
         wanted: &dyn Fn() -> bool,
     ) -> Result<Written, Fault> {
         self.ready()?;
         if !wanted() {
             return Ok(Written::Dropped);
         }
-        let result = self.put(key, times, payload, wanted);
+        let result = self.put(key, times, payload, sum, wanted);
         self.measure(key);
         if !matches!(result, Ok(Written::Saved { .. })) {
             // Works only on an empty directory, for example a new one.

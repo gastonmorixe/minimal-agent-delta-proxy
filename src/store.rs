@@ -1,6 +1,8 @@
 //! The contract between the cache coordinator and the disk engine. Rule IDs
 //! are in `docs/HYBRID-CACHE.md`. All calls run on the one disk thread (T2).
 
+use sha2::{Digest, Sha256};
+
 /// What a file holds. An image is shared only within one tenant (S2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
@@ -77,6 +79,17 @@ pub trait Store: Send {
         key: &Key,
         times: Times,
         payload: &[u8],
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Written, Fault> {
+        self.write_sum(key, times, payload, &Sha256::digest(payload).into(), wanted)
+    }
+    /// `write` for a caller that already has the SHA-256 of the payload.
+    fn write_sum(
+        &mut self,
+        key: &Key,
+        times: Times,
+        payload: &[u8],
+        sum: &[u8; 32],
         wanted: &dyn Fn() -> bool,
     ) -> Result<Written, Fault>;
     /// Set `last_use`. False: the file is absent, so write it again (S2).

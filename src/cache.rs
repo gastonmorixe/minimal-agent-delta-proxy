@@ -21,7 +21,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering::SeqCst},
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
     },
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -116,6 +116,9 @@ pub type Media = HashMap<Id, (String, Arc<Image>)>;
 pub struct Msg {
     text: Bytes,
     images: Vec<(usize, Arc<Image>)>,
+    /// SHA-256 state after the texts of the history up to this message. The
+    /// messages before a message never change, so the next save goes on here.
+    sum: OnceLock<Box<Sha256>>,
 }
 pub type History = Vec<Arc<Msg>>;
 
@@ -216,7 +219,8 @@ impl Msg {
         }
         text.shrink_to_fit();
         let text = text.into();
-        Ok(Arc::new(Self { text, images }))
+        let sum = OnceLock::new();
+        Ok(Arc::new(Self { text, images, sum }))
     }
     /// The text with `image` in each image place. No copy of a buffer.
     fn pieces(&self, image: impl Fn(&Image) -> Bytes, f: &mut dyn FnMut(Bytes)) {
@@ -334,9 +338,10 @@ impl PrefixHash {
 }
 
 type Index = Vec<(usize, Vec<(usize, String)>)>;
-/// The session payload: one JSON line with the length and the images of each
-/// message, then the texts.
-fn encode(history: &History) -> Vec<u8> {
+/// The session payload and its SHA-256. The payload is the texts, then a JSON
+/// index with the length and the images of each message, then the length of the
+/// index. The texts come first, so a save hashes only the new ones (O5).
+fn encode(history: &History) -> (Vec<u8>, Id) {
     let refs = |m: &Arc<Msg>| {
         m.images
             .iter()
@@ -344,23 +349,32 @@ fn encode(history: &History) -> Vec<u8> {
             .collect()
     };
     let index: Index = history.iter().map(|m| (m.text.len(), refs(m))).collect();
-    let mut out = serde_json::to_vec(&index).expect("a Vec takes all JSON");
+    let index = serde_json::to_vec(&index).expect("a Vec takes all JSON");
     // Equal sizes let the allocator use a freed buffer again. Else the memory
     // of the process grows while the session grows.
-    let len = out.len() + 1 + history.iter().map(|m| m.text.len()).sum::<usize>();
-    out.reserve_exact(len.next_multiple_of(1 << 20) - out.len());
-    out.push(b'\n');
+    let len = history.iter().map(|m| m.text.len()).sum::<usize>() + index.len() + 8;
+    let mut out = Vec::with_capacity(len.next_multiple_of(1 << 20));
     history.iter().for_each(|m| out.extend_from_slice(&m.text));
-    out
+    let known = history.iter().rposition(|m| m.sum.get().is_some());
+    let old = known.and_then(|i| history[i].sum.get());
+    let mut sum = old.map_or_else(Sha256::new, |s| (**s).clone());
+    let new = &history[known.map_or(0, |i| i + 1)..];
+    new.iter().for_each(|m| sum.update(&m.text));
+    if let Some(m) = new.last() {
+        let _ = m.sum.set(Box::new(sum.clone()));
+    }
+    let end = [&index[..], &(index.len() as u64).to_le_bytes()].concat();
+    out.extend_from_slice(&end);
+    (out, sum.chain_update(end).finalize().into())
 }
 type Stored = (Bytes, Vec<(usize, Id)>);
 fn decode(data: Bytes) -> Option<Vec<Stored>> {
-    let mut at = data.iter().position(|b| *b == b'\n')?;
-    let index: Index = serde_json::from_slice(&data[..at]).ok()?;
-    at += 1;
-    let mut out = vec![];
+    let (rest, len) = data.split_last_chunk::<8>()?;
+    let texts = rest.len().checked_sub(u64::from_le_bytes(*len) as usize)?;
+    let index: Index = serde_json::from_slice(&rest[texts..]).ok()?;
+    let (mut at, mut out) = (0usize, vec![]);
     for (len, refs) in index {
-        let end = at.checked_add(len).filter(|end| *end <= data.len())?;
+        let end = at.checked_add(len).filter(|end| *end <= texts)?;
         let refs: Option<Vec<_>> = refs
             .iter()
             .map(|(p, id)| Some((*p, parse_id(id)?)))
@@ -372,7 +386,46 @@ fn decode(data: Bytes) -> Option<Vec<Stored>> {
         out.push((data.slice(at..end), refs));
         at = end;
     }
-    (at == data.len()).then_some(out)
+    (at == texts).then_some(out)
+}
+
+#[cfg(test)]
+mod payload_tests {
+    use super::*;
+
+    /// Growth, a cut history with another end, a repeat and a reload.
+    #[test]
+    fn a_save_hashes_only_new_texts() {
+        let msg = |t: &str| Msg::new(json!({"content": t}), &Media::new(), &|i| i).unwrap();
+        let check = |h: &History| {
+            let (data, sum) = encode(h);
+            assert_eq!(sum, Id::from(Sha256::digest(&data)));
+            let texts: Vec<_> = decode(data.into())
+                .unwrap()
+                .into_iter()
+                .map(|s| s.0)
+                .collect();
+            assert!(texts.iter().eq(h.iter().map(|m| &m.text)));
+            assert!(h.last().is_none_or(|m| m.sum.get().is_some()));
+        };
+        check(&vec![]);
+        let mut a = vec![msg("one"), msg("two")];
+        check(&a);
+        let mut b = a[..1].to_vec();
+        a.extend([msg("three"), msg("four")]);
+        b.push(msg("other"));
+        for h in [&a, &b, &a, &a[..3].to_vec()] {
+            check(h);
+        }
+        // Poison an old state: the next save must start from it, not from zero.
+        let c = vec![msg("one"), msg("two")];
+        let _ = c[0].sum.set(Box::new(Sha256::new_with_prefix("bad")));
+        let (data, sum) = encode(&c);
+        assert_ne!(sum, Id::from(Sha256::digest(&data)));
+        for bad in [&b""[..], &[255; 8], &[9, 0, 0, 0, 0, 0, 0, 0]] {
+            assert!(decode(Bytes::copy_from_slice(bad)).is_none());
+        }
+    }
 }
 
 // ---- The index and the RAM layer ----
@@ -611,7 +664,11 @@ impl State {
                 .any(|(a, b)| !Arc::ptr_eq(&a.1, &b.1))
             {
                 let text = m.text.clone();
-                *m = Arc::new(Msg { text, images });
+                *m = Arc::new(Msg {
+                    text,
+                    images,
+                    sum: OnceLock::new(),
+                });
             }
         }
         let version = self.next_version();
@@ -1519,14 +1576,15 @@ impl Disk {
         }
         match save {
             Some((data, version, times)) if self.fault().is_none() => {
-                let payload = match data {
-                    Data::Image(i) => i.payload(),
+                let (payload, sum) = match data {
+                    Data::Image(i) => (i.payload(), None),
                     Data::Session(h) => {
                         self.save_images(key.tenant, &h, times)?;
-                        encode(&h).into()
+                        let (payload, sum) = encode(&h);
+                        (payload.into(), Some(sum))
                     }
                 };
-                self.write(key, version, times, &payload).map(|_| ())
+                self.write(key, version, times, &payload, sum).map(|_| ())
             }
             _ => Ok(()),
         }
@@ -1596,7 +1654,7 @@ impl Disk {
             // After an error the write shows if the fault is only in this file.
             let touch = |s: &mut dyn Store| s.touch(&key, times.last_use);
             let fresh = saved && self.call(Some(key), touch).unwrap_or(false);
-            if !fresh && !self.write(&key, version, times, &image.payload())? {
+            if !fresh && !self.write(&key, version, times, &image.payload(), None)? {
                 return Err(Fault::Io);
             }
             self.serve_reads();
@@ -1604,7 +1662,14 @@ impl Disk {
         Ok(())
     }
     /// False: a newer state replaced this version during the write (T2).
-    fn write(&mut self, key: &Key, version: u64, t: Times, data: &[u8]) -> Result<bool, Fault> {
+    fn write(
+        &mut self,
+        key: &Key,
+        version: u64,
+        t: Times,
+        data: &[u8],
+        sum: Option<Id>,
+    ) -> Result<bool, Fault> {
         self.make_room(data.len() as u64)?;
         let shared = self.shared.clone();
         let wanted = || {
@@ -1616,7 +1681,11 @@ impl Disk {
             shared.with(same).unwrap_or(false)
         };
         self.writing = Some(version);
-        let out = self.call(Some(*key), |s| s.write(key, t, data, &wanted));
+        self.writing = Some(version);
+        let out = self.call(Some(*key), |s| match &sum {
+            Some(sum) => s.write_sum(key, t, data, sum, &wanted),
+            None => s.write(key, t, data, &wanted),
+        });
         self.writing = None;
         let (file, allocated) = match out {
             Ok(Written::Dropped) => return Ok(false),
@@ -1888,6 +1957,7 @@ impl Disk {
             let mut msg = Msg {
                 text,
                 images: vec![],
+                sum: OnceLock::new(),
             };
             for (at, id) in refs {
                 let image = match images.get(&id) {
@@ -2002,13 +2072,15 @@ pub mod fake {
             let c = self.enter("read")?;
             Ok(c.files.get(key).map(|f| (entry(key, f), f.1.clone())))
         }
-        fn write(
+        fn write_sum(
             &mut self,
             key: &Key,
             times: Times,
             payload: &[u8],
+            sum: &Id,
             wanted: &dyn Fn() -> bool,
         ) -> Result<Written, Fault> {
+            assert_eq!(*sum, Id::from(Sha256::digest(payload)));
             self.wait(|c| c.hang);
             let on = {
                 let mut c = self.enter("write")?;
