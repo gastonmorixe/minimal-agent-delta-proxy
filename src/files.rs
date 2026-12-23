@@ -10,10 +10,10 @@
 use crate::store::{Entry, Fault, Key, Kind, Space, Store, Times, Written};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,11 +33,12 @@ pub const PROBE: &str = "PROBE.tmp";
 // `<step>.<before|after>[#<n>]=<mode>`. `#<n>` selects only the n-th hit.
 // Steps:
 //   data.{mkdir,write,sync,rename,dirsync,unlink,rmdir}  session and image files
+//   data.look                                            between S6 check and unlink
 //   marker.{write,sync,rename,dirsync,unlink}            marker in the proxy home
 //   id.{write,sync,rename,dirsync,unlink}                store ID file
 //   lock.{create,write,unlink}                           LOCK file
 //   root.{mkdir,rmdir,dirsync}                           store directory
-//   probe.{write,sync,unlink}                            test write
+//   probe.{write,sync,rename,unlink}                     test write
 //   purge.{dirsync,fullsync}                             end of a purge or reset
 // Modes: `error` (I/O error), `full` (no space), `abort` (SIGKILL, so macOS
 // writes no crash report), `block:<path>` (makes `<path>.reached`, then waits
@@ -115,9 +116,8 @@ fn own(m: &Metadata) -> bool {
     // SAFETY: geteuid has no preconditions.
     m.uid() == unsafe { libc::geteuid() }
 }
-pub fn private(m: &Metadata) -> bool {
-    let mode = if m.is_dir() { 0o700 } else { 0o600 };
-    own(m) && m.mode() & 0o7777 == mode && (m.is_dir() || m.is_file() && m.nlink() == 1)
+fn plain(m: &Metadata) -> bool {
+    own(m) && m.is_file() && m.nlink() == 1
 }
 /// `None` when the path is absent. Never follows a symlink.
 pub fn stat(path: &Path) -> io::Result<Option<Metadata>> {
@@ -126,6 +126,26 @@ pub fn stat(path: &Path) -> io::Result<Option<Metadata>> {
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
         Err(e) => Err(e),
     }
+}
+pub fn private(m: &Metadata) -> bool {
+    let mode = if m.is_dir() { 0o700 } else { 0o600 };
+    m.mode() & 0o7777 == mode && (plain(m) || own(m) && m.is_dir())
+}
+/// Our own object. Sets the private mode again: a restore or a `chmod -R` can
+/// change it. `PermissionDenied`: a symlink, a hard link or another owner.
+pub fn ours(path: &Path, dir: bool) -> io::Result<Option<Metadata>> {
+    let Some(m) = stat(path)? else {
+        return Ok(None);
+    };
+    let (good, mode) = match dir {
+        true => (own(&m) && m.is_dir(), 0o700),
+        false => (plain(&m), 0o600),
+    };
+    ensure(good, ErrorKind::PermissionDenied)?;
+    if !private(&m) {
+        fs::set_permissions(path, Permissions::from_mode(mode))?;
+    }
+    Ok(Some(m))
 }
 fn inode(m: &Metadata) -> (u64, u64) {
     (m.dev(), m.ino())
@@ -149,18 +169,28 @@ pub fn late(end: Instant) -> Result<(), Fault> {
     }
 }
 
+/// Successful sync calls of this process on files and on directories (O5).
+#[cfg(debug_assertions)]
+pub static SYNCS: [std::sync::atomic::AtomicU32; 2] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+fn count(_file: &File) -> io::Result<()> {
+    #[cfg(debug_assertions)]
+    SYNCS[usize::from(_file.metadata()?.is_dir())]
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
 fn fsync(file: &File) -> io::Result<()> {
     // SAFETY: the descriptor is open for this call.
     if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(())
+    count(file)
 }
 #[cfg(target_os = "macos")]
 fn sync_with(file: &File, command: libc::c_int) -> io::Result<()> {
     // SAFETY: both sync commands take only an open descriptor.
     if unsafe { libc::fcntl(file.as_raw_fd(), command) } != -1 {
-        return Ok(());
+        return count(file);
     }
     let e = io::Error::last_os_error();
     match e.raw_os_error() {
@@ -215,14 +245,15 @@ pub fn make_dir(tag: &str, path: &Path) -> io::Result<()> {
         DirBuilder::new().mode(0o700).create(path)
     })
 }
-/// Open our own private regular file. A wrong mode is a permission error.
+/// Open our own private regular file.
 pub fn open_private(path: &Path) -> io::Result<(File, Metadata)> {
+    ours(path, false)?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let meta = file.metadata()?;
-    ensure(private(&meta), ErrorKind::PermissionDenied)?;
+    ensure(plain(&meta), ErrorKind::PermissionDenied)?;
     Ok((file, meta))
 }
 /// Remove one regular file of this user. Anything else is not ours: false.
@@ -257,11 +288,10 @@ pub fn publish(
         })?;
         step(&format!("{tag}.sync"), || sync_file(&file))?;
         let allocated = blocks(&file.metadata()?);
-        if !wanted() {
-            return Ok(None);
-        }
-        step(&format!("{tag}.rename"), || fs::rename(tmp, to))?;
-        Ok(Some(allocated))
+        let renamed = step(&format!("{tag}.rename"), || {
+            Ok(wanted() && fs::rename(tmp, to).map(|()| true)?)
+        })?;
+        Ok(renamed.then_some(allocated))
     })();
     if !matches!(result, Ok(Some(_))) {
         let _ = unlink(tag, tmp); // `measure` finds a leftover and retries.
@@ -269,11 +299,13 @@ pub fn publish(
     result
 }
 
-/// Names in a real directory of this user. An absent directory is empty.
+/// An absent directory is empty. `InvalidData`: not a real directory of this
+/// user. It can lead to our files, so it must not look empty.
 pub fn names(dir: &Path) -> io::Result<Vec<String>> {
-    if !stat(dir)?.is_some_and(|m| m.is_dir() && own(&m)) {
+    let Some(m) = stat(dir)? else {
         return Ok(vec![]);
-    }
+    };
+    ensure(m.is_dir() && own(&m), ErrorKind::InvalidData)?;
     let mut out = vec![];
     for entry in fs::read_dir(dir)? {
         // Lossy, so that a foreign name still counts as a name.
@@ -348,8 +380,8 @@ fn cut(e: io::Error) -> io::Error {
         _ => e,
     }
 }
-fn load(path: &Path, key: &Key) -> io::Result<(Entry, Vec<u8>)> {
-    let (mut file, meta) = open_private(path)?;
+fn load(dir: &Dir, key: &Key) -> io::Result<(Entry, Vec<u8>)> {
+    let (mut file, meta) = dir.open_file(key)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.map_err(io::Error::other)?.as_secs();
     let (entry, sum) = decode(&mut file, &meta, key, now)?;
@@ -399,7 +431,7 @@ impl Dir {
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&path)
         })?;
-        ensure(private(&lock.metadata()?), ErrorKind::InvalidData)?;
+        ensure(plain(&lock.metadata()?), ErrorKind::InvalidData)?;
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(Fault::Locked),
@@ -462,9 +494,21 @@ impl Dir {
         let name = format!("{kind}{}{end}", hex::encode(key.id));
         self.tenant(&key.tenant).join(name)
     }
+    /// A tenant directory that is a symlink leads out of the store.
+    fn open_file(&self, key: &Key) -> io::Result<(File, Metadata)> {
+        ours(&self.tenant(&key.tenant), true)?;
+        open_private(&self.file(key, false))
+    }
+    fn list(&self, tenant: &[u8; 32]) -> io::Result<Vec<String>> {
+        let dir = self.tenant(tenant);
+        let _ = ours(&dir, true); // `names` gives the error.
+        names(&dir)
+    }
     fn remove(&self, path: &Path) -> Result<bool, Fault> {
         self.check()?;
-        let removed = unlink("data", path);
+        let parent = path.parent().unwrap_or(path);
+        let real = step("data.look", || ours(parent, true));
+        let removed = real.and_then(|_| unlink("data", path));
         if !matches!(removed, Ok(true)) {
             self.check()?; // An unmount in between must not look like a delete.
         }
@@ -487,8 +531,8 @@ impl Dir {
         let (mut count, mut result) = (0, Ok(()));
         for t in tenants {
             let dir = self.tenant(&t);
-            let list = names(&dir).unwrap_or_else(|_| {
-                result = result.and(Err(Fault::Io));
+            let list = self.list(&t).unwrap_or_else(|e| {
+                result = result.and(Err(e.into()));
                 vec![]
             });
             for name in list.iter().filter(|n| parse_file(t, n).is_some()) {
@@ -592,7 +636,8 @@ impl Files {
     /// Count what is on the disk now, also after a step that failed.
     fn measure(&mut self, key: &Key) {
         let Some(dir) = &self.dir else { return };
-        let size = |tmp| stat(&dir.file(key, tmp)).ok().flatten();
+        let real = stat(&dir.tenant(&key.tenant)).is_ok_and(|m| m.is_some_and(|m| m.is_dir()));
+        let size = |tmp| stat(&dir.file(key, tmp)).ok().flatten().filter(|_| real);
         let (file, tmp) = (size(false), size(true));
         if tmp.is_some() && !self.stale.contains(key) {
             self.stale.push(*key);
@@ -616,14 +661,13 @@ impl Files {
     ) -> io::Result<Written> {
         let dir = self.dir.as_ref().ok_or(ErrorKind::NotFound)?;
         let tenant = dir.tenant(&key.tenant);
-        let denied = ErrorKind::PermissionDenied;
-        ensure(private(&fs::symlink_metadata(&dir.root)?), denied)?;
-        match stat(&tenant)? {
-            Some(m) => ensure(m.is_dir() && private(&m), denied)?,
-            None => make_dir("data", &tenant)?,
+        ours(&dir.root, true)?;
+        if ours(&tenant, true)?.is_none() {
+            make_dir("data", &tenant)?;
         }
         let (tmp, to) = (dir.file(key, true), dir.file(key, false));
-        ensure(stat(&to)?.is_none_or(|m| m.is_file()), denied)?;
+        let free = stat(&to)?.is_none_or(|m| m.is_file());
+        ensure(free, ErrorKind::PermissionDenied)?;
         let header = encode(key, &times, payload);
         let parts: [&[u8]; 2] = [&header, payload];
         let Some(allocated) = publish("data", &tmp, &to, &parts, Some(times.last_use), wanted)?
@@ -653,7 +697,8 @@ impl Files {
         let found = if tmp {
             Err(ErrorKind::InvalidData.into())
         } else {
-            open_private(&path).and_then(|(mut f, m)| decode(&mut f, &m, &key, now))
+            dir.open_file(&key)
+                .and_then(|(mut f, m)| decode(&mut f, &m, &key, now))
         };
         let entry = match found {
             Ok((entry, _)) => Some(entry),
@@ -706,12 +751,13 @@ impl Store for Files {
                     self.dir()?.check()?; // Else an unmount looks like an empty store.
                     return Ok((out, true));
                 };
-                match names(&self.dir()?.tenant(&t)) {
+                match self.dir()?.list(&t) {
                     Ok(list) if list.is_empty() => {
                         let _ = self.dir()?.remove_tenant_dir(&t);
                         self.synced.remove(&t);
                     }
                     Ok(list) => scan.files = list.iter().filter_map(|n| parse_file(t, n)).collect(),
+                    Err(e) if e.kind() == ErrorKind::InvalidData => {} // Not ours.
                     // Report the fault once, but do not lose this batch.
                     Err(_) if !out.is_empty() => {
                         scan.tenants.push(t);
@@ -740,7 +786,7 @@ impl Store for Files {
         }
         let dir = self.dir()?;
         let path = dir.file(key, false);
-        match load(&path, key) {
+        match load(dir, key) {
             Ok(found) => return Ok(Some(found)),
             Err(e) if e.kind() == ErrorKind::NotFound => dir.check()?,
             Err(e) if e.kind() == ErrorKind::InvalidData => {
@@ -781,7 +827,7 @@ impl Store for Files {
         }
         let dir = self.dir()?;
         let set = || {
-            let (file, _) = open_private(&dir.file(key, false))?;
+            let (file, _) = dir.open_file(key)?;
             file.set_modified(time(last_use)?)
         };
         match set() {
@@ -822,8 +868,7 @@ impl Store for Files {
         }
         self.ready()?;
         let root = &self.dir()?.root;
-        let private = private(&fs::symlink_metadata(root)?);
-        ensure(private, ErrorKind::InvalidData)?;
+        ours(root, true)?;
         let tmp = root.join(PROBE);
         // `wanted` is false, so the file is written, synced and deleted.
         let test = publish("probe", &tmp, &tmp, &[b"probe"], None, &|| false);

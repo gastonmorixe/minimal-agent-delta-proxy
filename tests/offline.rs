@@ -239,13 +239,18 @@ fn damaged_marker_and_store() {
     let t = Temp::filled("damaged");
     let marker = t.home().join("cache.stores");
     private_file(&marker, "{");
-    for args in [&["status"][..], &RESET] {
-        t.expect(args, "", 1, &["cache.stores is damaged", "Move it away"]);
+    for (args, input) in [(&["status"][..], ""), (&PURGE, &tenant("a"))] {
+        t.expect(args, input, 1, &["cache.stores is damaged", "cache reset"]);
     }
     assert_eq!(t.files(), 3);
-    fs::rename(&marker, t.0.join("old-marker")).unwrap();
-    t.expect(&["status"], "", 0, &["state=not_listed check=ok"]);
-    t.expect(&RESET, "", 0, &["Deleted files: 3"]);
+    // The reset works, but the old list can name stores that nobody knows now.
+    let bad = t.home().join("cache.stores.bad");
+    for _ in 0..2 {
+        t.expect(&RESET, "", 1, &["FAILED", "cache.stores.bad", "plaintext"]);
+        assert_eq!(t.files(), 0);
+    }
+    fs::remove_file(&bad).unwrap();
+    t.expect(&RESET, "", 0, &["Deleted files: 0"]);
 
     t.fill(&t.cache());
     private_file(&t.cache().join("LOCK"), "x");

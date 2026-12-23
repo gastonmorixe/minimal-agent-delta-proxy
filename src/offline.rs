@@ -5,7 +5,7 @@ use crate::{
     auth::sha256_raw,
     config, files, home,
     store::Fault,
-    stores::{self, MARKER},
+    stores::{self, BAD_MARKER, MARKER},
 };
 use serde::Deserialize;
 use std::{
@@ -154,10 +154,19 @@ fn delete(home: &Path, path: &Path, on: bool, tenant: Option<[u8; 32]>) -> Resul
         )),
         Err(fault) => {
             let late = left().is_zero();
+            let unknown = stores::unknown_stores(home).ok().flatten();
             let (stores, pending) = timed_report(home, path)?;
             Err(format!(
                 "FAILED: the deletion is not complete. {}\n{stores}\n{}",
-                explain(fault, late, home, path),
+                match unknown {
+                    Some(bad) if fault == Fault::Io && !late => format!(
+                        "The known stores were processed, but {} is an old damaged list, and stores in it \
+                         can still hold plaintext. Look at the paths in it, remove those stores yourself, \
+                         then remove the file and run the command again.",
+                        bad.display()
+                    ),
+                    _ => explain(fault, late, home, path),
+                },
                 match pending {
                     true => "The deletions in pending= are recorded. The next proxy start, purge or reset continues them.",
                     false => "No deletion is recorded as pending. Correct the fault, then run the command again.",
@@ -186,8 +195,8 @@ fn explain(fault: Fault, late: bool, home: &Path, path: &Path) -> String {
             home.join("cache.identity").display()
         ),
         Fault::Foreign => format!(
-            "A directory is not a store of this version, or it is not safe: another owner, a mode \
-             other than 0700, a symlink, a parent that other users can write, or a network volume. \
+            "A directory is not a store of this version, or it is not safe: another owner, \
+             a symlink, a parent that other users can write, or a network volume. \
              Nothing was deleted there. See check= below, and look at {}. If you do not need the \
              content, remove it yourself. Else set cache.disk.path to a new directory.",
             path.display()
@@ -210,16 +219,14 @@ fn marker(home: &Path) -> Result<Vec<Item>, String> {
     let read = files::open_private(&file).and_then(|(mut f, _)| f.read_to_end(&mut bytes));
     match read {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
-        Ok(0) => return Ok(vec![]),
         Ok(_) => serde_json::from_slice(&bytes).ok(),
         Err(_) => None,
     }
     .ok_or_else(|| {
         format!(
             "FAILED: {} is damaged or not readable. It lists the stores and the pending deletions, \
-             so nothing was deleted. Move it away, then run `delta-proxy cache reset --confirm`: \
-             this finds the store at the configured path again. Remove stores at other paths \
-             yourself.",
+             so nothing was deleted. Run `delta-proxy cache reset --confirm`: it keeps the damaged \
+             file as {BAD_MARKER} and deletes the store at the configured path.",
             file.display()
         )
     })
@@ -289,7 +296,7 @@ fn inspect(
 ) -> io::Result<(&'static str, Option<String>)> {
     match files::stat(path)? {
         None => return Ok(("missing", None)),
-        Some(m) if !files::private(&m) => return Ok(("unsafe", None)),
+        Some(m) if !m.is_dir() => return Ok(("unsafe", None)),
         Some(_) => {}
     }
     for tenant in files::names(path)? {
