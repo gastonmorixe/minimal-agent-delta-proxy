@@ -96,7 +96,15 @@ impl Home {
 }
 impl Drop for Home {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        // A child that gets its SIGKILL now can still make a file: try again.
+        for _ in 0..50 {
+            match fs::remove_dir_all(&self.0) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                _ => break,
+            }
+        }
     }
 }
 
@@ -765,7 +773,7 @@ async fn damaged(both: bool, damage: impl Fn(&Home)) {
 /// Change one byte in the middle, or cut the file there.
 fn spoil(path: &Path, cut: bool) {
     let mut data = fs::read(path).unwrap();
-    let at = data.len() - 10;
+    let at = 256 + (data.len() - 256) / 2; // After the header (S1).
     data[at] ^= 1;
     data.truncate(if cut { at } else { data.len() });
     fs::write(path, data).unwrap();
