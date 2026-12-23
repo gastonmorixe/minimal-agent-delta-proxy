@@ -74,6 +74,7 @@ mod home;
 mod jsonc;
 mod monitor;
 mod store;
+mod stores;
 mod target_word;
 mod upstream;
 mod version;
