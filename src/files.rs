@@ -20,7 +20,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const HEADER: usize = 256;
 const SUM_AT: usize = 224;
 const MAGIC: &[u8; 8] = b"DPXCACHE";
-const VERSION: u32 = 1;
+/// Format version. 2: a session payload is the texts, then the JSON index,
+/// then the index length (todo 006). A version 1 file is a clean miss (S4).
+const VERSION: u32 = 2;
 const LOCK_TEXT: &[u8] = b"delta-proxy store 1\n";
 const BATCH: usize = 256;
 const FUTURE_SECS: u64 = 300;

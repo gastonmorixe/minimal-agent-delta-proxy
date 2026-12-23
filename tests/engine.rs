@@ -341,7 +341,7 @@ fn bad_files_are_misses_and_are_deleted() {
         ("unused header bit", true, Box::new(|p| flip(p, 200))),
         ("header checksum", true, Box::new(|p| flip(p, 230))),
         ("payload bit", false, Box::new(|p| flip(p, 260))),
-        ("version", true, Box::new(|p| header(p, &|h| h[8] = 2))),
+        ("version", true, Box::new(|p| header(p, &|h| h[8] = 1))),
         ("kind", true, Box::new(|p| header(p, &|h| h[12] = 1))),
         ("tenant", true, Box::new(|p| header(p, &|h| h[16] = 9))),
         ("id", true, Box::new(|p| header(p, &|h| h[48] = 9))),

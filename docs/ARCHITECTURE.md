@@ -101,7 +101,7 @@ CPU work on large bodies (steps 1 and 3) runs in `spawn_blocking`.
 <store>/<tenant hash>/i<id>      one image
 ```
 
-`<store>` is `<home>/cache` by default. The proxy also holds a lock on the home directory for its whole life. A file starts with a 256-byte header (fields in `files.rs`). The payload of a session is one JSON line with the length and the images of each message, then the message texts. Debug builds have fault points (`DELTA_PROXY_FAULT`) for the crash tests.
+`<store>` is `<home>/cache` by default. The proxy also holds a lock on the home directory for its whole life. A file starts with a 256-byte header (fields in `files.rs`). The payload of a session (format version 2) is the message texts, then a JSON index with the length and the images of each message, then the index length as 8 little-endian bytes. The texts come first so a save hashes only the new ones. Debug builds have fault points (`DELTA_PROXY_FAULT`) for the crash tests.
 
 ### Start and stop
 

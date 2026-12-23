@@ -2,6 +2,12 @@
 
 Notable changes to `delta-proxy`. Versions follow semver.
 
+## Unreleased
+
+### Changed
+
+- A session save hashes only the new texts (todo 006). The file format version is now 2: the payload is the texts, then the JSON index, then its length. A version 1 file is a clean miss (S4), so the first save after the upgrade reads each session again. The p95 of a save is 6 to 12 ms for 20 MB of text and 12 to 15 ms for 500 images in a local benchmark, below the 20 ms target. The image touches are not changed (todo 006, part B).
+
 ## 0.2.2 - 2026-12-23
 
 ### Fixed
