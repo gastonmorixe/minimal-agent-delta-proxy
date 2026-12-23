@@ -103,7 +103,7 @@ The cache is in RAM. With the disk layer (hybrid), a copy is also on disk, so sa
 {"cache":{"layers":["ram","disk"]}}
 ```
 
-Without `cache.layers` the cache is RAM only, also on a new install: the config template has the disk line only as a comment. A `cache` value that is not an object gives a warning and RAM only. The environment of the service overrides the file. Restart the service after a change.
+Without `cache.layers` the cache is RAM only. A new install is also RAM only: the config template has `"layers": ["ram"]`. A `cache` value that is not an object gives a warning and RAM only. The environment of the service overrides the file. Restart the service after a change.
 
 **The disk layer stores plaintext**: the messages of each session (prompts, replies, tool calls and results) and the images. It does not store proxy keys, provider keys or `Authorization` values. Tenants and sessions have hashed file names.
 

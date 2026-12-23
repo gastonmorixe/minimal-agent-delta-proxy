@@ -58,13 +58,13 @@ Status: accepted by five reviewers (storage, consistency, reliability, performan
 
 ## Operation
 
-**O1. Startup.** Take the home lock (wait 30 s), open the port, then open the store and scan on the disk thread. Scan names, sizes, times and headers in batches of 256, with live requests between them. A requested key is read directly. The scan deletes temporary files. Only an invalid configuration or a locked home stops startup.
+**O1. Startup.** Take the home lock (wait 30 s), open the port, then open the store and scan on the disk thread. Scan names, sizes, times and headers in batches of 256, with live requests between them. A requested key is read directly. The scan deletes temporary files. Only an invalid configuration, a locked home or a port that is in use stops startup.
 
 **O2. Shutdown.** On SIGTERM refuse new turns, wait up to 120 s for active turns, then up to 15 s for unsaved entries. Service timeout 150 s, and `deploy.sh` waits up to 160 s for the old process. Log what was lost.
 
 **O3. Configuration.** `layers` (`["ram"]` or both), `ram.max_mib` 2048, `disk.path`, `disk.max_mib` 5120, `disk.min_free_mib` 1024, and `max_body_mb` 90. Lifetimes stay 24 h by default. Only an explicit `cache.layers` or `CACHE_LAYERS` enables disk. An unknown `cache` key gives a warning, not a stop. `media_cap_mb` stays as a legacy key.
 
-**O4. Visibility.** First monitor line: the version and short commit of the running server (`-dirty` for uncommitted changes), then `restart_safe=yes|no`, reason, unsaved sessions and bytes, active turns. If the monitor is a different build, it says so. The monitor and `/readyz` read an atomic snapshot. `/readyz` is ready in `degraded`, with an empty body. The log uses fixed words, has no provider error bodies, and never panics or blocks a turn.
+**O4. Visibility.** First monitor line: the version and short commit of the running server (`-dirty` for uncommitted changes), then `restart_safe=yes|no`, reason, unsaved sessions and bytes, active turns. If the monitor is a different build, it says so. The monitor reads an atomic snapshot. `/readyz` is ready while the process serves, also in `degraded`, with an empty body. The monitor says `disk=opening` until the first probe passes. The log uses fixed words, has no provider error bodies, and never panics or blocks a turn.
 
 **O5. Performance targets.** At most 2 `prefix_hash` runs per resume. No `F_FULLFSYNC` in a turn. Bytes written without a new image: at most 1.2 x session text + 64 KB. Commit p95 on this Mac, from the end of the reply to `delta.done`, touches included, load below 8: 20 ms at 4 MB and 20 MB, also with 500 small images. Use counters in CI and times only as a local benchmark. 40 simultaneous turns: zero errors. 3 s stall per sync with 24 sessions: zero errors. Footprint for one 20 MB session: goal 300 MB, and at most 10 % growth from turn 30 to turn 100. `sha2/asm` on ARM.
 
