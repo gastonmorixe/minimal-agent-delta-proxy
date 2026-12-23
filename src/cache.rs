@@ -777,8 +777,8 @@ impl State {
         for (key, e) in &self.entries {
             if e.dead || e.unsaved() || e.touch() {
                 self.refill = true;
-                // The scan can still confirm this file.
-                let open = e.on_disk() && e.file.as_ref().is_some_and(|f| !f.seen);
+                // The scan can still confirm this file, but not of a dead entry.
+                let open = !e.dead && e.on_disk() && e.file.as_ref().is_some_and(|f| !f.seen);
                 let due = !open && e.retry.is_none_or(|(at, _)| at <= now);
                 if due && (e.dead || self.fault.is_none()) {
                     match active.contains(key) {
@@ -1285,6 +1285,9 @@ struct Disk {
     skipped: u32,
     again: Option<(Instant, Duration)>,
     unused: Unused,
+    /// A fault other than `full` came since the last recovery, so files are
+    /// possibly lost.
+    lost: bool,
     next_probe: Instant,
     delay: Duration,
     ok_since: Instant,
@@ -1315,6 +1318,7 @@ impl Disk {
             skipped: 0,
             again: None,
             unused,
+            lost: false,
             next_probe: Instant::now(),
             delay: RETRY_MIN,
             ok_since: Instant::now(),
@@ -1379,6 +1383,7 @@ impl Disk {
                 self.delay = RETRY_MIN;
             }
         }
+        self.lost |= reason != "full";
         self.with(|s| {
             s.fault = Some(reason);
             s.live.clear();
@@ -1420,12 +1425,13 @@ impl Disk {
             Ok(()) => {
                 log("cache disk ok");
                 self.ok_since = Instant::now();
+                let lost = std::mem::take(&mut self.lost);
                 self.with(|s| {
                     s.opened = true;
                     s.fault = None;
                     s.refill = true;
                     s.entries.values_mut().for_each(|e| e.retry = None);
-                    if old != Some("full") {
+                    if lost {
                         // Possibly not the same files.
                         let files = s.entries.values_mut().filter_map(|e| e.file.as_mut());
                         files.for_each(|f| f.seen = false);
@@ -2318,6 +2324,58 @@ mod tests {
             let writes = f.calls.iter().filter(|n| **n == "write").count();
             assert_eq!(writes, if lost { 3 } else { 1 });
         }
+    }
+
+    /// T5: "full" after a different fault does not hide that fault.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t5_full_after_a_fault_checks_the_files() {
+        let fake = Fake::default();
+        let c = cache(&fake, 1 << 30);
+        for id in ["a", "b", "c"] {
+            save(&c, id, message(id, &[])).await;
+        }
+        healthy(&c).await;
+        fake.set(|f| f.fault = Some(Fault::Missing));
+        assert_eq!(save(&c, "d", message("d", &[])).await, (true, false));
+        until("missing", || c.report(0).contains("disk=missing")).await;
+        fake.set(|f| {
+            f.files.clear();
+            f.fault = Some(Fault::Full);
+        });
+        until("full", || c.report(0).contains("disk=full")).await;
+        fake.set(|f| f.fault = None);
+        healthy(&c).await;
+        assert_eq!(fake.count(Kind::Session), 4);
+    }
+
+    /// C2: an entry that expires during a fault, and has no file after it,
+    /// goes away.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn c2_expiry_during_a_fault() {
+        let fake = Fake::default();
+        let c = cache(&fake, 1 << 30);
+        save(&c, "a", message("a", &[])).await;
+        healthy(&c).await;
+        fake.set(|f| f.fault = Some(Fault::Io));
+        c.advance(86401);
+        // Only the recovery starts the next try of the failed deletion.
+        let failed = || {
+            let mut s = lock(&c.0.state);
+            let e = s.entries.get_mut(&sid("a")).unwrap();
+            let failed = e.dead && e.retry.is_some();
+            if failed {
+                e.retry = Some((Instant::now() + RETRY_MAX, RETRY_MAX));
+            }
+            failed
+        };
+        until("failed deletion", failed).await;
+        until("fault", || c.report(0).contains("disk=io_error")).await;
+        fake.set(|f| {
+            f.files.clear();
+            f.fault = None;
+        });
+        until("gone", || lock(&c.0.state).entries.is_empty()).await;
+        healthy(&c).await;
     }
 
     /// S2: parallel uploads of one image end in one buffer.

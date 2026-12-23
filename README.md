@@ -108,7 +108,7 @@ Without `cache.layers` the cache is RAM only. A new install is also RAM only: th
 **The disk layer stores plaintext**: the messages of each session (prompts, replies, tool calls and results) and the images. It does not store proxy keys, provider keys or `Authorization` values. Tenants and sessions have hashed file names.
 
 - **Where:** `$DELTA_PROXY_HOME/cache`, or `cache.disk.path` (`CACHE_DISK_PATH`). Use a dedicated directory on a local disk. Directories have mode `0700` and files `0600`. Use disk encryption, and exclude the directory from backups.
-- **How long:** until `session_ttl_secs` or `media_ttl_secs` after the last use (24 h by default). An image stays as long as the longest session that uses it. A running proxy deletes expired files within about two minutes. While the proxy is stopped, nothing expires.
+- **How long:** until `session_ttl_secs` or `media_ttl_secs` after the last use (24 h by default). An image stays as long as the longest session that uses it. A running proxy deletes expired files within about two minutes. While the proxy is stopped, nothing expires. If the proxy cannot read the directory of a tenant, the expired data there stays until the directory is readable again. The monitor then shows `scan=partial`.
 - **Images:** each image is stored one time per tenant, in RAM and on disk.
 - **How much:** `cache.disk.max_mib` (5120) at most, and `cache.disk.min_free_mib` (1024) stays free on the volume. RAM has its own limit, `cache.ram.max_mib` (2048). Above a limit, the proxy removes expired entries first, then the least recently used.
 - **Faults:** a disk fault does not fail a turn. The worst result is one full resend.
