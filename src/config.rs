@@ -15,7 +15,7 @@ pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
 pub const DEFAULT_MEDIA_TTL: Duration = Duration::from_secs(24 * 3600);
 pub const DEFAULT_MEDIA_CAP_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_PORT: u16 = 8787;
-pub const DEFAULT_MAX_BODY_MB: usize = 16;
+pub const DEFAULT_MAX_BODY_MB: usize = 90;
 /// The longest wait for the next upstream bytes (headers or a body chunk).
 pub const DEFAULT_UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// The longest time for one upstream request, from connect to the last byte.
