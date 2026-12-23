@@ -1,6 +1,6 @@
 [package]
 name = "delta-proxy"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Delta proxy for OpenAI-compatible chat endpoints: the client sends only new messages and new media."
 

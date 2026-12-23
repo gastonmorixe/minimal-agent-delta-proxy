@@ -1207,6 +1207,13 @@ impl AsyncWrite for LimitedStream {
     }
 }
 
+/// The longest wait for active turns after a stop signal. launchd on macOS 27
+/// changes a larger `ExitTimeOut` to 60 s, and then sends SIGKILL. So this wait
+/// and `SAVE_LIMIT` together must stay below the limit in the service file.
+const TURN_LIMIT: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 40 } else { 120 });
+/// The longest wait for unsaved entries after `TURN_LIMIT`.
+const SAVE_LIMIT: Duration = Duration::from_secs(15);
+
 /// Serve until `stop`. Then refuse new turns, wait for the active turns, then
 /// for the unsaved entries, and return the last log line (O2).
 async fn serve(
@@ -1225,14 +1232,14 @@ async fn serve(
     let limit = async {
         // An error means that the server ended: its own arm wins then.
         let _ = rx.await;
-        tokio::time::sleep(Duration::from_secs(120)).await;
+        tokio::time::sleep(TURN_LIMIT).await;
     };
     tokio::select! {
         r = server.into_future() => r.expect("serve"),
         _ = limit => {}
     }
     let turns = app.monitor.turns();
-    let (sessions, bytes) = app.cache.flush(Duration::from_secs(15)).await;
+    let (sessions, bytes) = app.cache.flush(SAVE_LIMIT).await;
     format!("stopped: lost active_turns={turns} unsaved_sessions={sessions} unsaved_bytes={bytes}")
 }
 
@@ -1337,6 +1344,30 @@ mod tests {
     use tokio::net::TcpListener;
 
     const TEST_KEY: &str = "test-key";
+
+    /// The number between `start` and `end` in a service template.
+    fn template_secs(text: &str, start: &str, end: &str) -> Duration {
+        let rest = text.split_once(start).expect(start).1;
+        let secs = rest.split_once(end).expect(end).0;
+        Duration::from_secs(secs.parse().expect(secs))
+    }
+
+    #[test]
+    fn shutdown_ends_before_the_service_limit() {
+        let plist = include_str!("../deploy/com.gaston.delta-proxy.plist");
+        let start = "<key>ExitTimeOut</key>\n\t<integer>";
+        let launchd = template_secs(plist, start, "</integer>");
+        // launchd on macOS 27 changes a larger value to 60 s.
+        assert!(launchd <= Duration::from_secs(60), "{launchd:?}");
+        let unit = include_str!("../deploy/delta-proxy.service");
+        let systemd = template_secs(unit, "\nTimeoutStopSec=", "\n");
+        let service = match cfg!(target_os = "macos") {
+            true => launchd,
+            false => systemd,
+        };
+        let total = TURN_LIMIT + SAVE_LIMIT;
+        assert!(total < service, "{total:?} is not below {service:?}");
+    }
 
     #[tokio::test]
     async fn failed_turn_does_not_publish_upload() {

@@ -107,7 +107,7 @@ CPU work on large bodies (steps 1 and 3) runs in `spawn_blocking`.
 
 Start: make the home, load the settings, lock the home (wait up to 30 s), open the port, then open the store on the disk thread. The disk layer is on only with an explicit `cache.layers` or `CACHE_LAYERS`: the template of a new home is RAM only. Before the store opens, the disk thread deletes each store that the configuration does not use, also with the disk layer off. Requests do not wait for the scan. A requested file is read directly.
 
-SIGTERM or SIGINT: close the port, wait up to 120 s for the open requests, then up to 15 s for unsaved entries. The last log line tells what was lost: `stopped: lost active_turns=... unsaved_sessions=... unsaved_bytes=...`. With RAM only, it counts all sessions in RAM as unsaved.
+SIGTERM or SIGINT: close the port, wait for the open requests (up to 40 s on macOS, 120 s on other systems), then up to 15 s for unsaved entries. The last log line tells what was lost: `stopped: lost active_turns=... unsaved_sessions=... unsaved_bytes=...`. With RAM only, it counts all sessions in RAM as unsaved.
 
 ## Wire envelope
 

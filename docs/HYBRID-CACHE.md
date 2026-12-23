@@ -60,7 +60,7 @@ Status: accepted by five reviewers (storage, consistency, reliability, performan
 
 **O1. Startup.** Take the home lock (wait 30 s), open the port, then open the store and scan on the disk thread. Scan names, sizes, times and headers in batches of 256, with live requests between them. A requested key is read directly. The scan deletes temporary files. Only an invalid configuration, a locked home or a port that is in use stops startup.
 
-**O2. Shutdown.** On SIGTERM refuse new turns, wait up to 120 s for active turns, then up to 15 s for unsaved entries. Service timeout 150 s, and `deploy.sh` waits up to 160 s for the old process. Log what was lost.
+**O2. Shutdown.** On SIGTERM refuse new turns, wait for active turns (up to 40 s on macOS, 120 s on other systems), then up to 15 s for unsaved entries. The service timeout is 60 s on macOS, because launchd on macOS 27 permits no more, and 150 s with systemd. On macOS, `deploy.sh` waits up to 160 s for the old process, because an older service can have 150 s. Log what was lost.
 
 **O3. Configuration.** `layers` (`["ram"]` or both), `ram.max_mib` 2048, `disk.path`, `disk.max_mib` 5120, `disk.min_free_mib` 1024, and `max_body_mb` 90. Lifetimes stay 24 h by default. Only an explicit `cache.layers` or `CACHE_LAYERS` enables disk. An unknown `cache` key gives a warning, not a stop. `media_cap_mb` stays as a legacy key.
 

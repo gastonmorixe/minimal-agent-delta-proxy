@@ -13,8 +13,9 @@
 #      a. Render deploy/com.gaston.delta-proxy.plist from that ref into
 #         ~/Library/LaunchAgents.
 #      b. launchctl bootout, wait up to 160 s for the old process (it finishes
-#         its active turns), then bootstrap in user/<uid>. The user domain
-#         works over SSH on a Mac with no GUI login.
+#         its active turns, and an older service can have 150 s), then
+#         bootstrap in user/<uid>. The user domain works over SSH on a Mac
+#         with no GUI login.
 #      Linux, systemd:
 #      a. Render deploy/delta-proxy.service from that ref. User scope:
 #         ~/.config/systemd/user/delta-proxy.service. System scope:

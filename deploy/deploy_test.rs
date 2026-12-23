@@ -144,8 +144,11 @@ fn deploys() {
         let service = host.read(host.service());
         let binary = host.binary().display().to_string();
         assert_eq!(service.matches(&binary).count(), 1, "{service}");
-        let stop = ["<integer>150</integer>", "\nTimeoutStopSec=150\n"];
-        assert!(stop.iter().any(|s| service.contains(s)), "{service}");
+        let stop = match *os {
+            "Darwin" => "<key>ExitTimeOut</key>\n\t<integer>60</integer>",
+            _ => "\nTimeoutStopSec=150\n",
+        };
+        assert!(service.contains(stop), "{service}");
         assert!(!service.contains("DELTA_PROXY_DIR/"), "{service}");
     }
 }
@@ -178,6 +181,7 @@ fn failures_roll_back() {
 #[cfg(target_os = "macos")]
 fn waits_for_the_old_process() {
     let host = Host::new("Darwin", "slow");
+    // An older service can have a limit of 150 s.
     host.state("slow", &"x\n".repeat(150));
     host.state("refuse", "x\nx\n");
     let (ok, text) = host.deploy();

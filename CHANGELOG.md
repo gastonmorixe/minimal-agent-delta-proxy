@@ -2,6 +2,17 @@
 
 Notable changes to `delta-proxy`. Versions follow semver.
 
+## 0.2.2 - 2026-12-23
+
+### Fixed
+
+- A stop on macOS saves the cache before launchd ends the process. macOS 27 changes an `ExitTimeOut` above 60 s to 60 s, but the proxy waited up to 120 s for active turns before the save. So launchd could kill it first, and unsaved sessions were lost. On macOS, the proxy now waits up to 40 s for active turns, then up to 15 s to save. The plist has `ExitTimeOut` 60. Linux keeps 120 s, 15 s and `TimeoutStopSec=150`.
+
+### Upgrade notes
+
+- An older plist with `ExitTimeOut` 150 also works, because launchd on macOS 27 changes it to 60. `deploy.sh` installs the new plist.
+- On macOS, a turn that needs more than 40 s after the stop signal is now cut. The client must send it again.
+
 ## 0.2.1 - 2026-12-23
 
 ### Security

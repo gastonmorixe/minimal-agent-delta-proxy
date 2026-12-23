@@ -113,7 +113,7 @@ Without `cache.layers` the cache is RAM only. A new install is also RAM only: th
 - **How much:** `cache.disk.max_mib` (5120) at most, and `cache.disk.min_free_mib` (1024) stays free on the volume. RAM has its own limit, `cache.ram.max_mib` (2048). Above a limit, the proxy removes expired entries first, then the least recently used.
 - **Faults:** a disk fault does not fail a turn. The worst result is one full resend.
 
-**Restart.** With hybrid, clients continue their sessions. With RAM only, or if a file is absent, each client sends its full history once. On SIGTERM or SIGINT, the proxy refuses new requests, waits up to 120 s for active turns, then up to 15 s to save. So the service files allow 150 s (`ExitTimeOut`, `TimeoutStopSec`). Update an older service file before you use hybrid. The last log line shows what was lost. With RAM only, that line counts all sessions as unsaved.
+**Restart.** With hybrid, clients continue their sessions. With RAM only, or if a file is absent, each client sends its full history once. On SIGTERM or SIGINT, the proxy refuses new requests, waits for active turns (up to 40 s on macOS, 120 s on Linux), then up to 15 s to save. So the service files allow 60 s on macOS (`ExitTimeOut`) and 150 s on Linux (`TimeoutStopSec`). Update an older service file before you use hybrid. The last log line shows what was lost. With RAM only, that line counts all sessions as unsaved.
 
 **Turn hybrid off.** Set `["ram"]` and restart. The proxy deletes the store that it does not use any more. To be sure, stop the proxy and run `delta-proxy cache reset --confirm`.
 
@@ -281,13 +281,13 @@ curl -s http://127.0.0.1:8787/healthz
 | Key | Value | Why |
 | --- | --- | --- |
 | `KeepAlive` | `true` | launchd starts the proxy again after it exits, also after `kill -9`. |
-| `ExitTimeOut` | `150` | The proxy finishes its active turns (120 s) and saves (15 s). The launchd default stops it after 20 s. |
+| `ExitTimeOut` | `60` | The proxy finishes its active turns (40 s) and saves (15 s). The launchd default stops it after 20 s. macOS 27 changes a larger value to 60. |
 | `LimitLoadToSessionType` | `Aqua`, `Background` | A Mac with no GUI login (a headless server, SSH only) has only the `Background` session. Without this key, `launchctl bootstrap user/<uid>` fails with `5: Input/output error`. |
 | `ProcessType` | `Interactive` | Without it, launchd runs the job at scheduler priority 20. With it, the priority is 31, the same as a process started from a shell. |
 | `Umask` | `63` (octal `077`) | launchd makes the log file with this umask, so the log is `0600`. `deploy.sh` also runs `chmod 600` on an older log. |
 
 1. To restart after a new build (active turns finish first): `launchctl kickstart -k user/$(id -u)/com.gaston.delta-proxy`.
-2. To change the plist: `launchctl bootout user/$(id -u)/com.gaston.delta-proxy`, wait until `launchctl print` does not find the service (up to 150 s), edit, then `launchctl bootstrap` again. To change the binary path, set the complete `ProgramArguments` array: `plutil -replace ProgramArguments.0` inserts an element and keeps the old one.
+2. To change the plist: `launchctl bootout user/$(id -u)/com.gaston.delta-proxy`, wait until `launchctl print` does not find the service (up to 60 s, or 150 s for an older service on an older macOS), edit, then `launchctl bootstrap` again. To change the binary path, set the complete `ProgramArguments` array: `plutil -replace ProgramArguments.0` inserts an element and keeps the old one.
 3. To check the priority: `ps -o pid,nice,pri,command -p $(pgrep -f target/release/delta-proxy)`. Expect `NI 0` and `PRI 31`.
 4. Stop a manual `nohup` copy before the bootstrap. Two copies cannot both listen on the port.
 
