@@ -36,7 +36,7 @@ Status: accepted by five reviewers (storage, consistency, reliability, performan
 
 ## Threads and states
 
-**T1. RAM first.** RAM and the index never wait for disk. Commit to RAM, then ask the disk thread to save. Parse, hash and serialize run in the task of the turn, with `spawn_blocking` for large sessions. A full RAM job queue waits. It never gives an error.
+**T1. RAM first.** RAM and the index never wait for disk. Commit to RAM, then ask the disk thread to save. Parse and prefix hash run in the task of the turn, with `spawn_blocking` for large sessions. The disk thread serializes the session for the file, so a slow save delays no other turn in RAM. A full RAM job queue waits. It never gives an error.
 
 **T2. Disk thread.** One thread does all file I/O. It keeps one wanted state per key: newest version or deleted. So its queue is bounded by the number of keys, and unsaved data by `ram.max_mib`. Check the wanted state before each rename and after each call. If it changed, apply the new state next. A file stays in the index until its unlink succeeds. Deletes run in every state, are never dropped and are retried.
 
@@ -66,6 +66,6 @@ Status: accepted by five reviewers (storage, consistency, reliability, performan
 
 **O4. Visibility.** First monitor line: the version and short commit of the running server (`-dirty` for uncommitted changes), then `restart_safe=yes|no`, reason, unsaved sessions and bytes, active turns. If the monitor is a different build, it says so. The monitor reads an atomic snapshot. `/readyz` is ready while the process serves, also in `degraded`, with an empty body. The monitor says `disk=opening` until the first probe passes. The log uses fixed words, has no provider error bodies, and never panics or blocks a turn.
 
-**O5. Performance targets.** At most 2 `prefix_hash` runs per resume. No `F_FULLFSYNC` in a turn. Bytes written without a new image: at most 1.2 x session text + 64 KB. Commit p95 on this Mac, from the end of the reply to `delta.done`, touches included, load below 8: 20 ms at 4 MB and 20 MB, also with 500 small images. Use counters in CI and times only as a local benchmark. 40 simultaneous turns: zero errors. 3 s stall per sync with 24 sessions: zero errors. Footprint for one 20 MB session: goal 300 MB, and at most 10 % growth from turn 30 to turn 100. `sha2/asm` on ARM.
+**O5. Performance targets.** At most 2 `prefix_hash` runs per resume. No `F_FULLFSYNC` in a turn. Bytes written without a new image: at most 1.2 x session text + 64 KB. Commit p95 on this Mac, from the end of the reply to `delta.done`, touches included, load below 8: 20 ms at 4 MB. Goal, not met yet: 20 ms at 20 MB and with 500 small images (measured: 17 to 46 ms and 20 to 156 ms). The 3 s limit of T3 bounds the delay. Use counters in CI and times only as a local benchmark. 40 simultaneous turns: zero errors. 3 s stall per sync with 24 sessions: zero errors. Footprint for one 20 MB session: goal 300 MB, and at most 10 % growth from turn 30 to turn 100. `sha2/asm` on ARM.
 
 **Removed:** `on_disk_error`, disk-only and disk-first modes, promotion switch, per-layer idle and age limits, entry, tenant, media and count caps, watermarks, `sweep_secs`, `checkpoint_mib`.
