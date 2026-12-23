@@ -122,7 +122,7 @@ Stop the proxy. Set `DELTA_PROXY_HOME` to its absolute, physical home path (mode
 | `PORT` | `8787` | Listen port on `127.0.0.1`. |
 | `UPSTREAM_URL` | none (no built-in default) | Default upstream when a request has no `X-Delta-Upstream`. A base URL gets `/chat/completions` appended. With no default, a request without `X-Delta-Upstream` gets 400 `bad_upstream`. |
 | `UPSTREAM_KEY` | none | Upstream bearer token (empty is treated as unset). Used only when the client sends no `Authorization` and no `X-Delta-Upstream`. |
-| `MAX_BODY_MB` | `16` | Decompressed request body cap in MiB (after gzip decompression). |
+| `MAX_BODY_MB` | `90` | Decompressed request body cap in MiB (after gzip decompression). It must fit a full resend of the longest session: a client resends the complete history after an eviction or a proxy restart. |
 | `SESSION_TTL_SECS` | `86400` | Idle session lifetime in seconds, and the maximum for `x-delta-session-ttl`. Active in-flight sessions are not evicted. |
 | `MEDIA_TTL_SECS` | `86400` | Media cache entry lifetime in seconds, and the maximum for `x-delta-media-ttl`. |
 | `MEDIA_CAP_MB` | unset | Legacy alias for `CACHE_RAM_MEDIA_MAX_MIB`. Do not set both at the same level. Disk-only mode ignores the RAM cap. |
@@ -157,6 +157,8 @@ The proxy works with any provider endpoint and credential, so it has no host all
 | Idle time between upstream bytes | `UPSTREAM_IDLE_TIMEOUT_SECS` (300 s) | SSE error event `upstream_timeout`, no commit |
 | One upstream request (delta and passthrough) | `UPSTREAM_TOTAL_TIMEOUT_SECS` (900 s) | SSE error event `upstream_timeout`, no commit |
 | Non-2xx upstream body read | 64 KiB, 5 s | the rest is dropped, fixed `upstream_error` JSON |
+
+A delta reply is complete only when the upstream sent `data: [DONE]` or a `finish_reason`. An upstream error event, or a stream that ends without one of these, fails the turn with `upstream_error`.
 
 A delta stream that fails sends one `data: {"error": {"code": "...", "message": "upstream stream failed"}}` event, then ends with a transport error and no `delta.done`. The session keeps its last committed turn and is not in flight.
 

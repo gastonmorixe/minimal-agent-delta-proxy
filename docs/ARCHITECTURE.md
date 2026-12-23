@@ -54,14 +54,14 @@ The server binds `127.0.0.1:<PORT>` (default `8787`) with an Axum `Router` built
 Middleware layers wrap the router in Axum outer-to-inner execution order:
 
 1. `tower_http::decompression::RequestDecompressionLayer::new()` runs first on incoming requests. `Cargo.toml` enables the `decompression-gzip` feature, so gzip-compressed request bodies decompress before body extraction.
-2. `axum::extract::DefaultBodyLimit::max(max_body)` runs inside decompression (`max_body = MAX_BODY_MB * 1024 * 1024`, default `16` MiB). Enforcing the limit after decompression caps both raw JSON bodies and decompressed gzip payloads.
+2. `axum::extract::DefaultBodyLimit::max(max_body)` runs inside decompression (`max_body = MAX_BODY_MB * 1024 * 1024`, default `90` MiB). Enforcing the limit after decompression caps both raw JSON bodies and decompressed gzip payloads.
 
 ## Request Lifecycle in `delta`
 
 ```text
  ┌─────────────────────────────────────────────────────────────┐
  │ 1. Middleware: RequestDecompressionLayer (gzip)             │
- │    then DefaultBodyLimit (MAX_BODY_MB, default 16 MiB)      │
+ │    then DefaultBodyLimit (MAX_BODY_MB, default 90 MiB)      │
  └─────────────────────────────────────────────────────────────┘
                                 |
                                 v
@@ -209,7 +209,8 @@ Upstream streaming runs inside a spawned Tokio task writing to a bounded `mpsc::
 1. Response headers are `content-type: text/event-stream`, `cache-control: no-cache`, `x-accel-buffering: no`, and `x-delta-proxy: 1`.
 2. The receive loop uses `tokio::select! { biased; _ = tx.closed() => ..., item = s.next() => ... }`. Polling `tx.closed()` first aborts upstream consumption immediately when the client disconnects, sets `stream_ok = false`, clears `in_flight`, and skips committing the partial turn.
 3. Each chunk is forwarded downstream verbatim while complete `\n`-terminated SSE lines (plus any residual `buf` at clean EOF) pass to `apply_sse_line`.
-4. `apply_sse_line` strips `data:`, ignores `[DONE]`, records non-null top-level `usage`, and feeds `choices[0].delta` into `AssistantAccumulator`.
+4. `apply_sse_line` strips `data:`, records non-null top-level `usage`, and feeds `choices[0].delta` into `AssistantAccumulator`. A non-null top-level `error` fails the stream.
+5. A reply is complete after `[DONE]` or a non-empty `choices[0].finish_reason`. The loop still reads to EOF, because a usage chunk can follow the `finish_reason`. A clean EOF without one of the two is a cut reply: it fails with `upstream_error`, with no commit and no `delta.done`.
 
 `AssistantAccumulator` reconstructs the stored assistant message cleanly:
 
@@ -238,7 +239,7 @@ Upstream streaming runs inside a spawned Tokio task writing to a bounded `mpsc::
 | `502 Bad Gateway` | `{"error": {"code": "upstream_unreachable", "message": "upstream is unreachable"}}` | The connect to the resolved upstream failed (on `passthrough` or `delta`). `delta` releases `in_flight` and disarms `InFlightGuard`. The reply holds no URL and no `reqwest` text: the detail goes to stderr only. |
 | `504 Gateway Timeout` | `{"error": {"code": "upstream_timeout", "message": "upstream timed out"}}` | The upstream sent no response headers in time (idle or total timeout). |
 | `502 Bad Gateway` | `{"error": {"code": "upstream_error", "message": "upstream failed"}}` | Any other send failure. |
-| `200` SSE, then error | `data: {"error": {"code": "upstream_timeout" \| "upstream_too_large" \| "upstream_error", "message": "upstream stream failed"}}` | The delta stream failed after the headers: a timeout, a cap (line, reply size, tool call index), or a broken upstream stream. No `delta.done`, no commit. `in_flight` is cleared before the error event, so a retry right after it does not get 409 `turn_in_flight`. |
+| `200` SSE, then error | `data: {"error": {"code": "upstream_timeout" \| "upstream_too_large" \| "upstream_error", "message": "upstream stream failed"}}` | The delta stream failed after the headers: a timeout, a cap (line, reply size, tool call index), an upstream error event, a reply with no `[DONE]` and no `finish_reason`, or a broken upstream stream. No `delta.done`, no commit. `in_flight` is cleared before the error event, so a retry right after it does not get 409 `turn_in_flight`. |
 | Upstream non-2xx | `{"error": {"code", "type": "upstream_error", "message", "upstream_status": <n>}}` | Both routes. A 4xx or 5xx keeps its status and `retry-after`, because the client classifies by them (429 rate limit, 401 auth, 400 or 413 context length, 5xx overload). Any other status (a redirect) gets 502. `code` is the provider `error.code` or `error.type` when it is a short word and not a proxy code, else `upstream_error`. `message` is the provider `error.message` cut to 1 KiB, else `upstream returned <n>`. The proxy reads at most 64 KiB of the body in at most 5 s, logs 1 KiB with the client key redacted, and drops the rest. |
 
 Axum also rejects payloads larger than `MAX_BODY_MB` with `413 Payload Too Large` and malformed JSON envelopes before `delta` runs.
@@ -254,7 +255,7 @@ Axum also rejects payloads larger than `MAX_BODY_MB` with `413 Payload Too Large
 | `DELTA_PROXY_KEY` | unset | Comma-separated proxy keys, added to `keys/proxy-keys.jsonc`. With no enabled key, every route except `GET /healthz` returns 401. |
 | `UPSTREAM_URL` | unset (no built-in default) | Default upstream when `X-Delta-Upstream` is absent. A base URL gets `/chat/completions` appended. |
 | `UPSTREAM_KEY` | unset | Upstream bearer token. Empty string is treated as unset. Sent as `Authorization: Bearer <UPSTREAM_KEY>` only when the client sends no `Authorization` and no `X-Delta-Upstream`. |
-| `MAX_BODY_MB` | `16` | Maximum decompressed request body size in MiB (`DefaultBodyLimit`). |
+| `MAX_BODY_MB` | `90` | Maximum decompressed request body size in MiB (`DefaultBodyLimit`). |
 | `SESSION_TTL_SECS` | `86400` | Idle session TTL in seconds (24 hours), and the maximum for `x-delta-session-ttl`. Each session keeps its own TTL. In-flight sessions are never evicted. |
 | `MEDIA_TTL_SECS` | `86400` | Media cache entry TTL in seconds (24 hours), and the maximum for `x-delta-media-ttl`. Each entry keeps its own TTL. |
 | `MEDIA_CAP_MB` | unset | Legacy alias for `CACHE_RAM_MEDIA_MAX_MIB`. It does not limit disk storage. |

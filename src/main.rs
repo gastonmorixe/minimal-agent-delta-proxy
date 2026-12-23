@@ -53,7 +53,7 @@
 //!   (no built-in default).
 //! - `UPSTREAM_KEY`: upstream bearer key, used only when the client sends no
 //!   `Authorization` and no `X-Delta-Upstream`.
-//! - `PORT` (8787), `MAX_BODY_MB` (16), `SESSION_TTL_SECS` (86400),
+//! - `PORT` (8787), `MAX_BODY_MB` (90), `SESSION_TTL_SECS` (86400),
 //!   `MEDIA_TTL_SECS` (86400), `MEDIA_CAP_MB` (256),
 //!   `UPSTREAM_IDLE_TIMEOUT_SECS` (300), `UPSTREAM_TOTAL_TIMEOUT_SECS` (900),
 //!   `MAX_RESPONSE_MB` (64), `UPSTREAM_ALLOW_PRIVATE_HOSTS` (empty).
@@ -592,6 +592,9 @@ fn expand_refs(messages: &[Value], media: &HashMap<String, String>) -> Result<Ve
 struct AssistantAccumulator {
     role: Option<String>,
     assistant: Option<Value>,
+    /// The upstream sent `[DONE]` or a `finish_reason`. A clean EOF alone
+    /// can be a cut reply, so only a complete reply is committed.
+    complete: bool,
 }
 
 impl AssistantAccumulator {
@@ -689,7 +692,8 @@ fn append_str(slot: &mut Value, part: &str) {
     }
 }
 
-/// Apply one SSE line. Err: the upstream reply breaks a cap.
+/// Apply one SSE line. Err: the log text for a reply that breaks a cap or
+/// holds an error event.
 fn apply_sse_line(
     line: &str,
     usage: &mut Option<Value>,
@@ -698,20 +702,29 @@ fn apply_sse_line(
     if let Some(data) = line.trim().strip_prefix("data:") {
         let data = data.trim();
         if data == "[DONE]" {
+            acc.complete = true;
             return Ok(());
         }
         if let Ok(v) = serde_json::from_str::<Value>(data) {
+            // Some providers send `"error": null` on normal chunks.
+            if v.get("error").is_some_and(|e| !e.is_null()) {
+                return Err("the provider sent an error event");
+            }
             if let Some(u) = v.get("usage") {
                 if !u.is_null() {
                     *usage = Some(u.clone());
                 }
             }
-            if let Some(delta) = v
-                .get("choices")
-                .and_then(|c| c.get(0))
-                .and_then(|choice| choice.get("delta"))
-            {
-                acc.apply_delta(delta)?;
+            if let Some(choice) = v.get("choices").and_then(|c| c.get(0)) {
+                if let Some(delta) = choice.get("delta") {
+                    acc.apply_delta(delta)?;
+                }
+                if choice
+                    .get("finish_reason")
+                    .is_some_and(|f| !f.is_null() && f != "")
+                {
+                    acc.complete = true;
+                }
             }
         }
     }
@@ -907,16 +920,16 @@ async fn delta(
             };
             // Check the caps before the bytes go to the client (S04, S10).
             total_bytes = total_bytes.saturating_add(bytes.len());
-            let mut over: Option<&'static str> =
-                (total_bytes > max_response_bytes).then_some("upstream_too_large");
-            if over.is_none() {
+            let mut bad: Option<StreamFault> = (total_bytes > max_response_bytes)
+                .then_some(("upstream_too_large", "the reply is over the size cap"));
+            if bad.is_none() {
                 let scan_from = buf.len();
                 buf.extend_from_slice(&bytes);
-                over = scan_sse_lines(&mut buf, scan_from, &mut usage, &mut acc).err();
+                bad = scan_sse_lines(&mut buf, scan_from, &mut usage, &mut acc).err();
             }
-            if let Some(code) = over {
+            if let Some((code, why)) = bad {
                 stream_ok = false;
-                eprintln!("delta-proxy: upstream stream {code}: reply breaks a cap");
+                eprintln!("delta-proxy: upstream stream {code}: {why}");
                 drop(turn.take());
                 fail_stream(&tx, trailing_newlines, code).await;
                 break;
@@ -928,11 +941,17 @@ async fn delta(
             }
             trailing_newlines = next_trailing;
         }
-        if stream_ok && !buf.is_empty() {
+        if stream_ok {
+            // The last line can have no newline.
             let line = String::from_utf8_lossy(&buf);
-            if let Err(code) = apply_sse_line(&line, &mut usage, &mut acc) {
+            let end = apply_sse_line(&line, &mut usage, &mut acc).and_then(|()| {
+                acc.complete
+                    .then_some(())
+                    .ok_or("the reply ended with no [DONE] and no finish_reason")
+            });
+            if let Err(why) = end {
                 stream_ok = false;
-                eprintln!("delta-proxy: upstream stream {code}: reply breaks a cap");
+                eprintln!("delta-proxy: upstream stream upstream_error: {why}");
                 drop(turn.take());
                 fail_stream(&tx, trailing_newlines, "upstream_error").await;
             }
@@ -982,29 +1001,32 @@ async fn delta(
         .unwrap()
 }
 
+/// Why a stream failed: the fixed error code for the client, and the log text.
+type StreamFault = (&'static str, &'static str);
+
 /// Apply each complete SSE line in `buf` and keep the rest. Only bytes from
 /// `scan_from` are new, so a long line is not scanned again on each chunk.
-/// Err: a fixed error code, when a line is over `MAX_SSE_LINE_BYTES` or a
-/// delta breaks a cap.
+/// Err: a line is over `MAX_SSE_LINE_BYTES`, or `apply_sse_line` failed.
 fn scan_sse_lines(
     buf: &mut Vec<u8>,
     scan_from: usize,
     usage: &mut Option<Value>,
     acc: &mut AssistantAccumulator,
-) -> Result<(), &'static str> {
+) -> Result<(), StreamFault> {
+    const LONG_LINE: StreamFault = ("upstream_too_large", "an SSE line is over the size cap");
     let mut from = scan_from;
     while let Some(rel) = buf[from..].iter().position(|b| *b == b'\n') {
         let pos = from + rel;
         if pos > MAX_SSE_LINE_BYTES {
-            return Err("upstream_too_large");
+            return Err(LONG_LINE);
         }
         let line: Vec<u8> = buf.drain(..=pos).collect();
         let line = String::from_utf8_lossy(&line);
-        apply_sse_line(&line, usage, acc).map_err(|_| "upstream_error")?;
+        apply_sse_line(&line, usage, acc).map_err(|why| ("upstream_error", why))?;
         from = 0;
     }
     if buf.len() > MAX_SSE_LINE_BYTES {
-        return Err("upstream_too_large");
+        return Err(LONG_LINE);
     }
     Ok(())
 }
@@ -1253,7 +1275,7 @@ mod tests {
             upstream_url: Some(upstream_url),
             upstream_key: None,
             proxy_keys: vec![ProxyKey::new("test", TEST_KEY)],
-            max_body_mb: 16,
+            max_body_mb: config::DEFAULT_MAX_BODY_MB,
             session_ttl: DEFAULT_SESSION_TTL,
             media_ttl: DEFAULT_MEDIA_TTL,
             cache: config::CacheConfig {
@@ -1422,7 +1444,8 @@ mod tests {
                         .body(Body::from(sse))
                         .unwrap()
                 }
-            }),
+            })
+            .layer(axum::extract::DefaultBodyLimit::disable()),
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3019,6 +3042,141 @@ mod tests {
         assert_eq!(sse_error_codes(text), ["upstream_too_large"]);
         assert!(parse_delta_done(text).is_none());
         assert_no_commit(&app, "s-big").await;
+    }
+
+    const FINISH: &str =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+    const ERROR_EVENT: &str =
+        "data: {\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}\n\n";
+
+    #[tokio::test]
+    async fn test_http_incomplete_reply_ends_stream_without_commit() {
+        let done = "data: [DONE]\n\n";
+        let open = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":null}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{\"content\":\"y\"},\"finish_reason\":\"\"}]}\n\n";
+        for (name, sse) in [
+            ("content, error, eof", format!("{CHUNK}{ERROR_EVENT}")),
+            ("error only", ERROR_EVENT.to_string()),
+            ("no end marker", CHUNK.to_string()),
+            ("empty reply", String::new()),
+            ("null and empty finish_reason", open.to_string()),
+            ("error, then DONE", format!("{CHUNK}{ERROR_EVENT}{done}")),
+            (
+                "finish_reason, then error",
+                format!("{FINISH}{ERROR_EVENT}"),
+            ),
+            (
+                "error in a last line with no newline",
+                format!("{CHUNK}{FINISH}{}", ERROR_EVENT.trim_end()),
+            ),
+        ] {
+            let (app, out) = turn_with_reply(sse, "s-cut", |_| {}).await;
+            let text = out.as_ref().unwrap_or_else(|t| t);
+            assert!(parse_delta_done(text).is_none(), "{name}: {text}");
+            assert!(out.is_err(), "{name}: the stream must end with an error");
+            let codes = sse_error_codes(text);
+            assert_eq!(
+                codes.last().map(String::as_str),
+                Some("upstream_error"),
+                "{name}: {text}"
+            );
+            assert_no_commit(&app, "s-cut").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http_complete_reply_commits_with_done_or_finish_reason() {
+        let null_error = "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n";
+        let usage = "data: {\"choices\":[],\"usage\":{\"completion_tokens\":7}}\n\n";
+        for (name, sse, tokens) in [
+            (
+                "finish_reason, late usage, no DONE",
+                format!("{CHUNK}{FINISH}{usage}"),
+                json!(7),
+            ),
+            (
+                "finish_reason in a last line with no newline",
+                format!("{CHUNK}{}", FINISH.trim_end()),
+                Value::Null,
+            ),
+            (
+                "null error field, DONE",
+                format!("{null_error}data: [DONE]\n\n"),
+                Value::Null,
+            ),
+        ] {
+            let (_, out) = turn_with_reply(sse, "s-full", |_| {}).await;
+            let text = out.unwrap_or_else(|t| panic!("{name}: stream error: {t}"));
+            let done = parse_delta_done(&text).unwrap_or_else(|| panic!("{name}: {text}"));
+            assert_eq!(done["prefix_len"], 2, "{name}");
+            assert_eq!(done["usage"]["completion_tokens"], tokens, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http_stall_after_finish_reason_still_fails() {
+        let up = spawn_slow_upstream(FINISH, FINISH, None).await;
+        let mut cfg = test_config(up);
+        cfg.upstream_idle_timeout = Duration::from_millis(300);
+        let app = app_from(cfg);
+        let base = spawn_proxy(app.clone()).await;
+        let out = delta_turn_bounded(&base, "s-fin-stall").await;
+        let text = out.expect_err("the stream must end with an error");
+        assert_eq!(sse_error_codes(&text), ["upstream_timeout"], "{text}");
+        assert!(parse_delta_done(&text).is_none());
+        assert_no_commit(&app, "s-fin-stall").await;
+    }
+
+    #[tokio::test]
+    async fn test_http_error_event_keeps_the_previous_turn() {
+        let ok = format!("{CHUNK}data: [DONE]\n\n");
+        let bad = format!("{CHUNK}{ERROR_EVENT}");
+        let (up, seen) = spawn_scripted_upstream(vec![ok.clone(), bad, ok]).await;
+        let base = spawn_proxy(app_from(test_config(up))).await;
+        let client = test_client();
+        let send = |body: Value| {
+            client
+                .post(format!("{base}/v1/delta/chat/completions"))
+                .json(&body)
+                .send()
+        };
+        let first = send(delta_body("s-keep", "t1")).await.unwrap();
+        let done = parse_delta_done(&read_all(first).await.unwrap()).unwrap();
+        let mut next = delta_body("s-keep", "t2");
+        next["prefix_len"] = done["prefix_len"].clone();
+        next["prefix_hash"] = done["prefix_hash"].clone();
+        next["messages"] = json!([{"role": "user", "content": "second"}]);
+        let failed = send(next.clone()).await.unwrap();
+        read_all(failed).await.expect_err("turn 2 must fail");
+        // The same continuation works at once, on the state of turn 1.
+        let retry = send(next).await.unwrap();
+        assert_eq!(retry.status(), StatusCode::OK);
+        let done = parse_delta_done(&read_all(retry).await.unwrap()).unwrap();
+        assert_eq!(done["prefix_len"], 4);
+        let seen = seen.lock().await;
+        assert_eq!(seen[1]["messages"], seen[2]["messages"]);
+        assert_eq!(seen[2]["messages"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_http_full_resend_above_16_mib_is_accepted_by_default() {
+        let (up, seen) = spawn_scripted_upstream(vec![]).await;
+        // `test_config` uses the default body limit.
+        let base = spawn_proxy(app_from(test_config(up))).await;
+        let text = "x".repeat(18 << 20);
+        let mut body = delta_body("s-large", "t1");
+        body["messages"] = json!([{"role": "user", "content": text}]);
+        let r = test_client()
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(parse_delta_done(&read_all(r).await.unwrap()).is_some());
+        let seen = seen.lock().await;
+        let sent = seen[0]["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(sent.len(), 18 << 20);
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@ pub const CONFIG_TEMPLATE: &str = r#"// delta-proxy config (JSONC: comments and 
   // "port": 8787,                                         // env PORT
   // "default_upstream_url": "https://api.openai.com/v1",  // env UPSTREAM_URL (no default: X-Delta-Upstream is then required)
   // "upstream_key": "",                                   // env UPSTREAM_KEY (only with no client Authorization and no X-Delta-Upstream)
-  // "max_body_mb": 16,                                    // env MAX_BODY_MB
+  // "max_body_mb": 90,                                    // env MAX_BODY_MB
   // "session_ttl_secs": 86400,                            // env SESSION_TTL_SECS
   // "media_ttl_secs": 86400,                              // env MEDIA_TTL_SECS
   // Disk stores plaintext prompts and media. Use ["ram"] to disable persistence.
