@@ -70,9 +70,18 @@ fn mib(
 fn load_cache(
     home: &Path,
     env: &dyn Fn(&str) -> Option<String>,
-    mut file: Map<String, Value>,
+    file: Option<Value>,
     notes: &mut Vec<String>,
 ) -> Result<CacheConfig, String> {
+    let mut file = match file {
+        Some(Value::Object(m)) => m,
+        None => Map::new(),
+        // v0.1.2 ignored this key, so a strange value must not stop the start.
+        Some(_) => {
+            notes.push("WARNING: cache is not an object, so it is ignored".into());
+            Map::new()
+        }
+    };
     let mut child = |key: &str| match file.remove(key) {
         None => Ok(Map::new()),
         Some(Value::Object(m)) => Ok(m),
@@ -192,8 +201,7 @@ struct FileConfig {
     media_ttl_secs: Option<u64>,
     /// Legacy: accepted, not used.
     media_cap_mb: Option<Value>,
-    #[serde(default)]
-    cache: Map<String, Value>,
+    cache: Option<Value>,
     upstream_idle_timeout_secs: Option<u64>,
     upstream_total_timeout_secs: Option<u64>,
     max_response_mb: Option<usize>,
@@ -543,7 +551,6 @@ mod tests {
         let home = test_home("invalid-cache");
         init_home(&home).unwrap();
         for bad in [
-            r#"null"#,
             r#"{"layers":[]}"#,
             r#"{"layers":["file"]}"#,
             r#"{"ram":1}"#,
@@ -564,14 +571,13 @@ mod tests {
         let home = test_home("upgrade-cache");
         init_home(&home).unwrap();
         let fresh = load_config(&home, &no_env).unwrap().0.cache;
-        assert_eq!(fresh.layers, ["ram", "disk"]);
+        // Only an explicit setting enables disk, also in a new home (O3).
+        assert_eq!(fresh.layers, ["ram"]);
         assert_eq!(fresh.disk_path, home.join("cache"));
-        // An existing home without a cache key stays RAM only.
-        std::fs::remove_file(home::config_path(&home)).unwrap();
-        init_home(&home).unwrap();
-        assert_eq!(load_config(&home, &no_env).unwrap().0.cache.layers, ["ram"]);
-        std::fs::write(home::config_path(&home), "{}").unwrap();
-        assert_eq!(load_config(&home, &no_env).unwrap().0.cache.layers, ["ram"]);
+        for old in ["{}", r#"{"cache":null}"#, r#"{"cache":true}"#] {
+            std::fs::write(home::config_path(&home), old).unwrap();
+            assert_eq!(load_config(&home, &no_env).unwrap().0.cache.layers, ["ram"]);
+        }
         let old = r#"{"media_cap_mb":3,"cache":{"promote":true,
             "ram":{"max_mib":5,"idle_secs":8},"disk":{"path":"data","max_mib":6,"low_pct":1}}}"#;
         std::fs::write(home::config_path(&home), old).unwrap();

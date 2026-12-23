@@ -18,10 +18,10 @@ pub const CONFIG_TEMPLATE: &str = r#"// delta-proxy config (JSONC: comments and 
   // "max_body_mb": 90,                                    // env MAX_BODY_MB
   // "session_ttl_secs": 86400,                            // env SESSION_TTL_SECS
   // "media_ttl_secs": 86400,                              // env MEDIA_TTL_SECS
-  // The disk layer stores plaintext prompts and media, so that a restart keeps
-  // the sessions. Use ["ram"] to store nothing on disk.
+  // With ["ram", "disk"] a restart keeps the sessions, but prompts and media are
+  // then on disk as plaintext. With ["ram"] nothing is on disk.
   "cache": {
-    "layers": ["ram", "disk"],                            // env CACHE_LAYERS=ram,disk
+    "layers": ["ram"],                                    // env CACHE_LAYERS=ram,disk
     // "ram": {"max_mib": 2048},                          // env CACHE_RAM_MAX_MIB
     // "disk": {"path": "cache", "max_mib": 5120, "min_free_mib": 1024} // env CACHE_DISK_PATH, CACHE_DISK_MAX_MIB, CACHE_DISK_MIN_FREE_MIB
   },
@@ -46,8 +46,12 @@ pub const KEYS_TEMPLATE: &str = r#"// delta-proxy keys (JSONC: comments and trai
 "#;
 
 /// `DELTA_PROXY_HOME` (a leading `~/` expands to `$HOME`), or
-/// `$HOME/.minimal-agent/delta-proxy`.
+/// `$HOME/.minimal-agent/delta-proxy`. A link to a directory is resolved, so
+/// that the lock and the store have one real path.
 pub fn resolve_home(env: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    named_home(env).map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+}
+fn named_home(env: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
     let home = env("HOME").filter(|h| !h.is_empty());
     match env("DELTA_PROXY_HOME").filter(|h| !h.is_empty()) {
         Some(p) => match p.strip_prefix("~/") {
@@ -142,26 +146,18 @@ fn fix_file_mode(path: &Path, notes: &mut Vec<String>) -> Result<(), String> {
 /// Returns notes for the startup log.
 pub fn init_home(home: &Path) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
-    let fresh = match std::fs::symlink_metadata(home) {
-        Ok(meta) if meta.is_dir() => std::fs::read_dir(home)
-            .map_err(|e| e.to_string())?
-            .next()
-            .is_none(),
-        Ok(_) => return Err("proxy home must be a directory, not a symlink".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+    match std::fs::symlink_metadata(home) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err("proxy home must be a directory".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
-    };
+    }
     ensure_dir_0700(home)?;
     ensure_dir_0700(&home.join(KEYS_DIR))?;
     ensure_dir_0700(&home.join(LOGS_DIR))?;
     let cfg = config_path(home);
     let keys = keys_path(home);
-    let template = if fresh {
-        CONFIG_TEMPLATE
-    } else {
-        r#"{"cache":{"layers":["ram"]}}"#
-    };
-    write_template_if_missing(&cfg, template, &mut notes)?;
+    write_template_if_missing(&cfg, CONFIG_TEMPLATE, &mut notes)?;
     write_template_if_missing(&keys, KEYS_TEMPLATE, &mut notes)?;
     fix_file_mode(&cfg, &mut notes)?;
     fix_file_mode(&keys, &mut notes)?;
@@ -207,6 +203,18 @@ mod tests {
             _ => None,
         };
         assert_eq!(resolve_home(&env).unwrap(), PathBuf::from("/abs"));
+        // A link to a directory worked in v0.1.2, so it must start here too.
+        let real = test_home("linked");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = real.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let env = |k: &str| (k == "DELTA_PROXY_HOME").then(|| link.display().to_string());
+        let home = resolve_home(&env).unwrap();
+        assert_eq!(home, real.canonicalize().unwrap());
+        init_home(&home).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_dir_all(&real).unwrap();
     }
 
     #[test]
@@ -221,7 +229,7 @@ mod tests {
         assert_eq!(mode(&keys_path(&home)), 0o600);
         // Templates parse as JSONC.
         let c = crate::jsonc::read_jsonc(&config_path(&home)).unwrap();
-        assert_eq!(c["cache"]["layers"], serde_json::json!(["ram", "disk"]));
+        assert_eq!(c["cache"]["layers"], serde_json::json!(["ram"]));
         let k = crate::jsonc::read_jsonc(&keys_path(&home)).unwrap();
         assert_eq!(k["keys"], serde_json::json!([]));
         let _ = std::fs::remove_dir_all(&home);
