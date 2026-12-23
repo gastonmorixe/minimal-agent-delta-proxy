@@ -249,6 +249,16 @@ fn damaged_marker_and_store() {
         t.expect(&RESET, "", 1, &["FAILED", "cache.stores.bad", "plaintext"]);
         assert_eq!(t.files(), 0);
     }
+    // Damaged again: the text must not send the operator in a circle.
+    let good = fs::read(&marker).unwrap();
+    private_file(&marker, "{");
+    t.expect(
+        &RESET,
+        "",
+        1,
+        &["paths in both files", "remove the older file"],
+    );
+    fs::write(&marker, good).unwrap();
     fs::remove_file(&bad).unwrap();
     t.expect(&RESET, "", 0, &["Deleted files: 0"]);
 
@@ -259,6 +269,20 @@ fn damaged_marker_and_store() {
     fs::remove_dir_all(t.cache()).unwrap();
     t.expect(&["status"], "", 0, &["check=missing"]);
     t.expect(&RESET, "", 0, &["Deleted files: 0"]);
+}
+
+#[test]
+fn status_changes_no_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Temp::filled("modes");
+    let files = ["LOCK", "ID"].map(|n| t.cache().join(n));
+    for f in &files {
+        fs::set_permissions(f, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    t.expect(&["status"], "", 0, &["check=ok"]);
+    for f in &files {
+        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o644);
+    }
 }
 
 #[test]

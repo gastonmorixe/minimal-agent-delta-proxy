@@ -160,9 +160,9 @@ fn delete(home: &Path, path: &Path, on: bool, tenant: Option<[u8; 32]>) -> Resul
                 "FAILED: the deletion is not complete. {}\n{stores}\n{}",
                 match unknown {
                     Some(bad) if fault == Fault::Io && !late => format!(
-                        "The known stores were processed, but {} is an old damaged list, and stores in it \
-                         can still hold plaintext. Look at the paths in it, remove those stores yourself, \
-                         then remove the file and run the command again.",
+                        "{} is an old damaged list, and stores in it can still hold plaintext. Look at the \
+                         paths in it, remove those stores yourself, then remove the file and run the \
+                         command again. For the known stores, see pending= below.",
                         bad.display()
                     ),
                     _ => explain(fault, late, home, path),
@@ -223,11 +223,22 @@ fn marker(home: &Path) -> Result<Vec<Item>, String> {
         Err(_) => None,
     }
     .ok_or_else(|| {
+        let file = file.display();
+        let bad = home.join(BAD_MARKER);
+        let next = match files::stat(&bad) {
+            Ok(None) => format!(
+                "Run `delta-proxy cache reset --confirm`: it keeps the damaged file as {BAD_MARKER} \
+                 and deletes the store at the configured path."
+            ),
+            _ => format!(
+                "An older damaged list is at {}. Look at the paths in both files, remove those stores \
+                 yourself, remove the older file, then run `delta-proxy cache reset --confirm`.",
+                bad.display()
+            ),
+        };
         format!(
-            "FAILED: {} is damaged or not readable. It lists the stores and the pending deletions, \
-             so nothing was deleted. Run `delta-proxy cache reset --confirm`: it keeps the damaged \
-             file as {BAD_MARKER} and deletes the store at the configured path.",
-            file.display()
+            "FAILED: {file} is damaged or not readable. It lists the stores and the pending deletions, \
+             so nothing was deleted. {next}"
         )
     })
 }
@@ -288,6 +299,14 @@ fn line(path: &Path, state: &str, pending: &str, id: Option<&str>) -> String {
     )
 }
 
+/// Opens a file without the mode repair of the engine: status changes nothing.
+fn peek(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
 /// Reads only names and sizes, and changes nothing.
 fn inspect(
     path: &Path,
@@ -319,8 +338,8 @@ fn inspect(
         }
     }
     let mut text = vec![];
-    match files::open_private(&path.join(files::LOCK)) {
-        Ok((file, _)) => file.take(64).read_to_end(&mut text)?,
+    match peek(&path.join(files::LOCK)) {
+        Ok(file) => file.take(64).read_to_end(&mut text)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(("no_lock", None)),
         Err(e) => return Err(e),
     };
@@ -328,7 +347,14 @@ fn inspect(
         .strip_prefix("delta-proxy store ")
         .and_then(|v| v.trim_end().parse::<u32>().ok())
         .map(|v| v.to_string());
-    let found = files::read_id(path)?;
+    let found = match peek(&path.join(files::ID)) {
+        Ok(file) => {
+            let mut id = String::new();
+            file.take(64).read_to_string(&mut id).ok().map(|_| id)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
     let check = match id {
         _ if format.is_none() => "foreign",
         Some(id) if found.as_deref() != Some(id) => "other_id",
