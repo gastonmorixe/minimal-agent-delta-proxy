@@ -64,7 +64,7 @@ Status: accepted by five reviewers (storage, consistency, reliability, performan
 
 **O3. Configuration.** `layers` (`["ram"]` or both), `ram.max_mib` 2048, `disk.path`, `disk.max_mib` 5120, `disk.min_free_mib` 1024, and `max_body_mb` 90. Lifetimes stay 24 h by default. Only an explicit `cache.layers` or `CACHE_LAYERS` enables disk. An unknown `cache` key gives a warning, not a stop. `media_cap_mb` stays as a legacy key.
 
-**O4. Visibility.** First monitor line: `restart_safe=yes|no`, reason, unsaved sessions and bytes, active turns. The monitor and `/readyz` read an atomic snapshot. `/readyz` is ready in `degraded`, with an empty body. The log uses fixed words, has no provider error bodies, and never panics or blocks a turn.
+**O4. Visibility.** First monitor line: the version and short commit of the running server (`-dirty` for uncommitted changes), then `restart_safe=yes|no`, reason, unsaved sessions and bytes, active turns. If the monitor is a different build, it says so. The monitor and `/readyz` read an atomic snapshot. `/readyz` is ready in `degraded`, with an empty body. The log uses fixed words, has no provider error bodies, and never panics or blocks a turn.
 
 **O5. Performance targets.** At most 2 `prefix_hash` runs per resume. No `F_FULLFSYNC` in a turn. Bytes written without a new image: at most 1.2 x session text + 64 KB. Commit p95 on this Mac, from the end of the reply to `delta.done`, touches included, load below 8: 20 ms at 4 MB and 20 MB, also with 500 small images. Use counters in CI and times only as a local benchmark. 40 simultaneous turns: zero errors. 3 s stall per sync with 24 sessions: zero errors. Footprint for one 20 MB session: goal 300 MB, and at most 10 % growth from turn 30 to turn 100. `sha2/asm` on ARM.
 
