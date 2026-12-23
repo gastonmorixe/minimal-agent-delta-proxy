@@ -52,6 +52,18 @@ Next steps after the install:
 2. Run it in the foreground: `UPSTREAM_URL=https://api.openai.com/v1 delta-proxy`. It listens on `127.0.0.1:8787`.
 3. To run it as a launchd or systemd service, use [`deploy/deploy.sh`](deploy/deploy.sh). See "Run as a macOS LaunchAgent" and "Run as a Linux systemd service" below.
 
+## Live monitor
+
+After you install the new binary and restart the service, run `delta-proxy monitor` as the service user. For remote access, run `ssh -t user@host 'delta-proxy monitor'`. Use the same `DELTA_PROXY_HOME` as the service. The monitor reads a local Unix socket (`monitor.sock`, mode `0600`). It needs no API key and opens no HTTP route.
+
+The view updates each second. Press Space to pause or resume, or `q` to quit. Use `delta-proxy monitor --once` for a plain text snapshot.
+
+- Requests: authenticated chat traffic, live duration in milliseconds, and the last 64 results. Errors include cancellations and stream failures.
+- Cache: live sessions, images, other files, media bytes and limit, hits, misses, TTL removals and capacity evictions.
+- Saved: compares decompressed delta request bytes with rebuilt upstream JSON bytes for finished requests that reached reconstruction. This is not network traffic after compression. Negative values mean the envelope was larger.
+
+Counters reset on restart. Snapshots exclude keys, prompts and file contents.
+
 ## Endpoints
 
 | Method and Path | Behavior |

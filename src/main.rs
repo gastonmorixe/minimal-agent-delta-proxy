@@ -66,8 +66,10 @@
 
 mod auth;
 mod config;
+mod dashboard;
 mod home;
 mod jsonc;
+mod monitor;
 mod target_word;
 mod upstream;
 mod version;
@@ -118,6 +120,8 @@ struct App {
     http_private: reqwest::Client,
     sessions: Mutex<HashMap<String, Session>>,
     media: Mutex<HashMap<String, MediaEntry>>,
+    cache: CacheCounters,
+    monitor: Arc<monitor::Monitor>,
 }
 
 impl App {
@@ -128,6 +132,8 @@ impl App {
             cfg,
             sessions: Mutex::new(HashMap::new()),
             media: Mutex::new(HashMap::new()),
+            cache: CacheCounters::default(),
+            monitor: Arc::default(),
         }
     }
 
@@ -140,6 +146,52 @@ impl App {
             &self.http
         }
     }
+}
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+#[derive(Default)]
+struct CacheCounters {
+    session_hits: AtomicU64,
+    session_misses: AtomicU64,
+    session_expiries: AtomicU64,
+    media_hits: AtomicU64,
+    media_misses: AtomicU64,
+    media_expiries: AtomicU64,
+    media_evictions: AtomicU64,
+}
+
+// Skip stale entries between request sweeps. Never hold both locks at once.
+async fn cache_report(app: &App) -> String {
+    let sessions = app
+        .sessions
+        .lock()
+        .await
+        .values()
+        .filter(|s| s.in_flight || !now_expired(s.last_used, s.ttl))
+        .count();
+    let (mut media, mut images, mut bytes) = (0, 0, 0usize);
+    for entry in app.media.lock().await.values() {
+        if !now_expired(entry.last_used, entry.ttl) {
+            media += 1;
+            bytes += entry.bytes;
+            if entry
+                .data_url
+                .get(..11)
+                .is_some_and(|s| s.eq_ignore_ascii_case("data:image/"))
+            {
+                images += 1;
+            }
+        }
+    }
+    let c = &app.cache;
+    format!(
+        "sessions={sessions} hits={} misses={} expiries={}\n\
+         media={media} images={images} files={} bytes={bytes} cap_bytes={} hits={} misses={} evictions={} expiries={}",
+        c.session_hits.load(Relaxed), c.session_misses.load(Relaxed), c.session_expiries.load(Relaxed),
+        media - images, app.cfg.media_cap_bytes, c.media_hits.load(Relaxed), c.media_misses.load(Relaxed),
+        c.media_evictions.load(Relaxed), c.media_expiries.load(Relaxed),
+    )
 }
 
 #[derive(Clone)]
@@ -769,6 +821,7 @@ fn apply_sse_line(
 async fn delta(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    axum::Extension(progress): axum::Extension<Arc<monitor::Progress>>,
     axum::Json(req): axum::Json<DeltaRequest>,
 ) -> Response {
     if req.canon != 0 && req.canon != 1 {
@@ -847,7 +900,11 @@ async fn delta(
         }
         // Evict expired first so expired entries are not resurrected on hit.
         // Each entry expires by its own TTL, never by this request's header.
+        let before = media.len();
         media.retain(|_, e| !now_expired(e.last_used, e.ttl));
+        app.cache
+            .media_expiries
+            .fetch_add((before - media.len()) as u64, Relaxed);
         // Refresh last_used (and the TTL, same tenant only) on referenced
         // hits before LRU cap eviction.
         for hash in &referenced_hashes {
@@ -866,6 +923,7 @@ async fn delta(
             if let Some(k) = oldest {
                 if let Some(e) = media.remove(&k) {
                     total -= e.bytes;
+                    app.cache.media_evictions.fetch_add(1, Relaxed);
                 }
             }
         }
@@ -874,6 +932,9 @@ async fn delta(
             if let Some(entry) = media.get_mut(&scoped_key(&target.tenant, hash)) {
                 entry.last_used = Instant::now();
                 referenced_media.insert(hash.clone(), entry.clone());
+                app.cache.media_hits.fetch_add(1, Relaxed);
+            } else {
+                app.cache.media_misses.fetch_add(1, Relaxed);
             }
         }
     }
@@ -883,9 +944,19 @@ async fn delta(
     let mut guard = {
         let mut session_guard = app.sessions.lock().await;
         // Each session expires by its own TTL, never by this request's header.
+        let before = session_guard.len();
         session_guard.retain(|_, s| !now_expired(s.last_used, s.ttl) || s.in_flight);
+        app.cache
+            .session_expiries
+            .fetch_add((before - session_guard.len()) as u64, Relaxed);
 
-        match session_guard.get_mut(&sid) {
+        let session = session_guard.get_mut(&sid);
+        if session.is_some() {
+            app.cache.session_hits.fetch_add(1, Relaxed);
+        } else {
+            app.cache.session_misses.fetch_add(1, Relaxed);
+        }
+        match session {
             Some(s) if !req.prefix_hash.is_empty() || req.prefix_len > 0 => {
                 if s.in_flight {
                     return conflict("turn_in_flight", Some(s));
@@ -973,7 +1044,10 @@ async fn delta(
         .client_for(&target)
         .post(&target.url)
         .headers(target.headers)
-        .body(body_str)
+        .body({
+            progress.rebuilt(body_str.len());
+            body_str
+        })
         .send()
         .await;
     let r = match res {
@@ -1113,6 +1187,9 @@ async fn delta(
             result
         };
 
+        if done_line.is_none() {
+            progress.fail();
+        }
         if let Some(line) = done_line {
             let _ = tx.send(Ok(Bytes::from(line))).await;
         }
@@ -1219,6 +1296,10 @@ fn build_router(app: Arc<App>) -> Router {
         .route("/v1/chat/completions", post(passthrough))
         .route("/v1/delta/chat/completions", post(delta))
         .route_layer(axum::middleware::from_fn_with_state(
+            app.monitor.clone(),
+            monitor::track,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
             app.clone(),
             require_proxy_key,
         ));
@@ -1271,6 +1352,17 @@ fn startup(env: &dyn Fn(&str) -> Option<String>) -> Result<(Config, u16), String
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "monitor") {
+        if args.len() > 2 || args.get(1).is_some_and(|a| a != "--once") {
+            eprintln!("Usage: delta-proxy monitor [--once]");
+            std::process::exit(2);
+        }
+        if let Err(e) = monitor::command(args.len() == 2) {
+            eprintln!("delta-proxy monitor: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(out) = version::output_for(&args, &version::BUILD) {
         println!("{out}");
         return;
@@ -1287,10 +1379,13 @@ async fn main() {
 
     let app = Arc::new(App::new(cfg, system_lookup()));
 
-    let router = build_router(app);
+    let router = build_router(app.clone());
 
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
+    if let Err(e) = monitor::start(app) {
+        eprintln!("delta-proxy monitor unavailable: {e}");
+    }
     eprintln!("delta-proxy listening on http://{addr}");
     axum::serve(listener, router).await.expect("serve");
 }
@@ -2299,6 +2394,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cache_report_expiry_and_miss() {
+        let app = make_app("http://127.0.0.1:1".into(), 100);
+        let old = Instant::now() - Duration::from_secs(10);
+        app.media.lock().await.insert(
+            "old".into(),
+            MediaEntry {
+                bytes: 4,
+                data_url: "data".into(),
+                last_used: old,
+                ttl: Duration::from_secs(1),
+            },
+        );
+        app.sessions.lock().await.insert(
+            "old".into(),
+            Session {
+                messages: vec![],
+                prefix_hash: String::new(),
+                last_used: old,
+                ttl: Duration::from_secs(1),
+                in_flight: false,
+            },
+        );
+        let before = cache_report(&app).await;
+        assert!(before.contains("sessions=0 hits=0 misses=0 expiries=0"));
+        assert!(before.contains("media=0 images=0 files=0 bytes=0 cap_bytes=100"));
+        let base = spawn_proxy(app.clone()).await;
+        let response = test_client()
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .json(&json!({"canon": 1, "session_id": "new", "messages": [{
+                "role": "user", "content": [{"type": "image_ref", "sha256": sha256_hex(b"missing")}]
+            }]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let after = cache_report(&app).await;
+        assert!(after.contains("sessions=0 hits=0 misses=1 expiries=1"));
+        assert!(after.contains("hits=0 misses=1 evictions=0 expiries=1"));
+    }
+
+    #[tokio::test]
     async fn test_http_media_last_used_refreshed_on_hit() {
         let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
             .to_string();
@@ -2398,6 +2534,12 @@ mod tests {
         assert_eq!(r2.status(), StatusCode::OK);
         let _ = r2.text().await.unwrap();
 
+        let report = cache_report(&app).await;
+        assert!(report.contains(&format!(
+            "media=2 images=2 files=0 bytes={} cap_bytes={cap}",
+            cap - 10
+        )));
+        assert!(report.contains("hits=1 misses=0 evictions=1 expiries=0"));
         let m = app.media.lock().await;
         assert!(
             m.contains_key(&tkey(&app, &sha1)),
