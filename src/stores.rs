@@ -3,7 +3,6 @@
 //! The marker `<home>/cache.stores` changes first, the store second. So each
 //! crash leaves a state that the next `connect` can finish. The caller holds
 //! the home lock, thus only one process changes the marker.
-#![allow(dead_code)] // Until the startup and the commands use it.
 
 use crate::files::{
     ensure, free_space, late, make_dir, names, open_private, parse_hash, private, publish, read_id,
@@ -405,6 +404,7 @@ fn resolve(configured: Option<&Path>) -> Result<Option<PathBuf>, Fault> {
 
 /// Continue the deletions of a former run. Call it at startup, on the disk
 /// thread. An error means that at least one deletion is still pending.
+#[allow(dead_code)] // Used by tests until the engine fixes are merged.
 pub fn continue_deletions(home: &Path, configured: Option<&Path>) -> Result<u64, Fault> {
     let configured = resolve(configured)?;
     let mut marker = Marker::load(home, Instant::now() + LIMIT)?;
@@ -422,10 +422,12 @@ pub fn delete_unused(home: &Path, configured: Option<&Path>) -> Result<u64, Faul
 
 /// Delete all files of one tenant, in each store of this home. The store must
 /// be closed. Returns the number of deleted files.
+#[allow(dead_code)] // Used by tests until the engine fixes are merged.
 pub fn purge(home: &Path, configured: Option<&Path>, tenant: &[u8; 32]) -> Result<u64, Fault> {
     command(home, configured, Some(*tenant), LIMIT)
 }
 /// Delete all files in each store of this home. The store must be closed.
+#[allow(dead_code)] // Used by tests until the engine fixes are merged.
 pub fn reset(home: &Path, configured: Option<&Path>) -> Result<u64, Fault> {
     command(home, configured, None, LIMIT)
 }

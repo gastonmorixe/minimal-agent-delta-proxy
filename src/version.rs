@@ -23,9 +23,23 @@ pub const BUILD: BuildInfo = BuildInfo {
 };
 
 impl BuildInfo {
+    /// The first 7 characters of the commit, and the dirty mark.
+    fn short_sha(&self) -> String {
+        let (sha, mark) = match self.git_sha.strip_suffix("-dirty") {
+            Some(sha) => (sha, "-dirty"),
+            None => (self.git_sha, ""),
+        };
+        format!("{}{mark}", sha.chars().take(7).collect::<String>())
+    }
+
+    /// `<label> (<short sha>)`.
+    pub fn short(&self) -> String {
+        format!("{} ({})", self.label, self.short_sha())
+    }
+
     /// `delta-proxy <label> (<short sha> <YYYY-MM-DD> <target> <channel>)`.
     pub fn line(&self) -> String {
-        let sha: String = self.git_sha.chars().take(7).collect();
+        let sha = self.short_sha();
         let date: String = self.build_date.chars().take(10).collect();
         format!(
             "delta-proxy {} ({sha} {date} {} {})",
@@ -94,6 +108,17 @@ mod tests {
             ..INFO
         };
         assert!(info.line().contains("(unknown 2026-12-20 "));
+    }
+
+    #[test]
+    fn dirty_mark() {
+        let info = BuildInfo {
+            git_sha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678-dirty",
+            ..INFO
+        };
+        assert!(info.line().contains("(a1b2c3d-dirty 2026-12-20 "));
+        assert!(info.short().ends_with(" (a1b2c3d-dirty)"));
+        assert!(info.json().contains("5678-dirty\""));
     }
 
     #[test]

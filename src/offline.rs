@@ -3,7 +3,7 @@
 //! Exit codes: 0 done, 1 failed or still pending, 2 wrong arguments.
 use crate::{
     auth::sha256_raw,
-    config, disk, files, home,
+    config, files, home,
     store::Fault,
     stores::{self, MARKER},
 };
@@ -14,13 +14,6 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
-};
-
-// Keeps the build free of dead code warnings until `disk.rs` is removed.
-const _: () = {
-    let _ = disk::Disk::open_offline;
-    let _ = disk::Disk::drain_garbage;
-    let _ = disk::Disk::reset;
 };
 
 const USAGE: &str = "Usage:

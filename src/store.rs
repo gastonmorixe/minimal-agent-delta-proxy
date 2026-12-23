@@ -1,6 +1,5 @@
 //! The contract between the cache coordinator and the disk engine. Rule IDs
 //! are in `docs/HYBRID-CACHE.md`. All calls run on the one disk thread (T2).
-#![allow(dead_code)] // Until the coordinator uses the engine.
 
 /// What a file holds. An image is shared only within one tenant (S2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

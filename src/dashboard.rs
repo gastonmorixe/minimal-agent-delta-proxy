@@ -71,6 +71,9 @@ fn render(frame: &mut Frame<'_>, snapshot: &str, paused: bool) {
         return;
     }
     let mut lines = snapshot.lines();
+    // The build goes to the title. An old server sends no restart_safe.
+    let first = lines.next().unwrap_or_default();
+    let (build, safe) = first.split_at(first.find("restart_safe=").unwrap_or(first.len()));
     let summary = lines.next().unwrap_or_default();
     let traffic = lines.next().unwrap_or_default();
     let cache: Vec<_> = lines
@@ -80,11 +83,15 @@ fn render(frame: &mut Frame<'_>, snapshot: &str, paused: bool) {
         .collect();
     let columns = lines.next().unwrap_or_default();
     let overview = Paragraph::new(vec![
+        match safe.starts_with("restart_safe=yes") {
+            true => Line::from(safe).green(),
+            false => Line::from(safe).yellow(),
+        },
         Line::from(summary).bold(),
         Line::from(traffic).green(),
     ])
     .wrap(Wrap { trim: true });
-    let overview_height = [summary, traffic]
+    let overview_height = [safe, summary, traffic]
         .iter()
         .map(|s| Line::from(*s).width().div_ceil(area.width as usize).max(1))
         .sum::<usize>()
@@ -109,7 +116,7 @@ fn render(frame: &mut Frame<'_>, snapshot: &str, paused: bool) {
         " LIVE ".black().on_green()
     };
     frame.render_widget(
-        Line::from(vec![state.bold(), " Delta Proxy".cyan().bold()]),
+        Line::from(vec![state.bold(), " ".into(), build.cyan().bold()]),
         title,
     );
     frame.render_widget(overview, stats);
@@ -170,7 +177,7 @@ mod tests {
 
     #[test]
     fn renders_snapshot_and_small_windows() {
-        let snapshot = "uptime 2s\nsaved 8 B\nhits 1\nmisses 0\nREQUESTS\nSTATUS  PATH\nLIVE    /active\n200     /done";
+        let snapshot = "delta-proxy 0.2.0 (abc1234)   restart_safe=no reason=hung\nuptime 2s\nsaved 8 B\nhits 1\nmisses 0\nREQUESTS\nSTATUS  PATH\nLIVE    /active\n200     /done";
         for (width, height) in [(80, 20), (24, 8), (12, 3)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
@@ -189,6 +196,8 @@ mod tests {
                 assert!(text.contains("LIVE    /active"));
             }
             if width == 80 {
+                assert!(text.contains("PAUSED  delta-proxy 0.2.0 (abc1234)"));
+                assert!(text.contains("restart_safe=no reason=hung"));
                 assert!(text.contains("misses 0"));
                 assert!(text.contains("200     /done"));
             }

@@ -6,7 +6,6 @@
 //! Header, 256 bytes, little endian: magic 8, version 4, kind 4, tenant 32,
 //! id 32, created 8, ttl 8, payload length 8, payload SHA-256 32, zeros up to
 //! 224, then the SHA-256 of the first 224 bytes.
-#![allow(dead_code)] // Until the coordinator uses the engine.
 
 use crate::store::{Entry, Fault, Key, Kind, Space, Store, Times, Written};
 use sha2::{Digest, Sha256};

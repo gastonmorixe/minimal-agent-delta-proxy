@@ -13,9 +13,20 @@ fn main() {
     for var in ["DP_CHANNEL", "DP_VERSION_LABEL", "SOURCE_DATE_EPOCH"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
-    println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=src/target_word.rs");
+    // The reflog changes on each commit and checkout, `.git/HEAD` does not. Git
+    // gives the path, because `.git` is a file in a worktree or a submodule.
+    for name in ["HEAD", "logs/HEAD"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", name]) {
+            if std::path::Path::new(&path).exists() {
+                println!("cargo:rerun-if-changed={path}");
+            }
+        }
+    }
+    // An edit of any tracked file can change the dirty mark.
+    for file in git(&["ls-files"]).unwrap_or_default().lines() {
+        println!("cargo:rerun-if-changed={file}");
+    }
 
     let sha = git_sha().unwrap_or_else(|| "unknown".to_string());
     let date = rfc3339(build_epoch());
@@ -36,16 +47,18 @@ fn non_empty_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
+fn git(args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    out.status.success().then(|| text.trim().to_string())
+}
+
+/// The commit, with `-dirty` after it if a tracked file has a change.
 fn git_sha() -> Option<String> {
-    let out = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    (!sha.is_empty()).then_some(sha)
+    let sha = git(&["rev-parse", "HEAD"]).filter(|s| !s.is_empty())?;
+    let status = ["--no-optional-locks", "status", "--porcelain", "-uno"];
+    let clean = git(&status).is_some_and(|s| s.is_empty());
+    Some(if clean { sha } else { format!("{sha}-dirty") })
 }
 
 /// `SOURCE_DATE_EPOCH` when set, else now.

@@ -1,9 +1,12 @@
 //! The disk engine and the store level, also with faults in a child process.
 //! The modules are compiled in here, because the package has no library for them.
+#[allow(dead_code)] // Each test file uses only a part.
 #[path = "../src/files.rs"]
 mod files;
+#[allow(dead_code)] // Each test file uses only a part.
 #[path = "../src/store.rs"]
 mod store;
+#[allow(dead_code)] // Each test file uses only a part.
 #[path = "../src/stores.rs"]
 mod stores;
 
@@ -945,7 +948,12 @@ fn full_and_unmounted_volume() {
     assert_eq!(result, Err(Fault::Full));
     assert_eq!(payload(&mut files, &a()).unwrap(), OLD);
     // Fill the volume to the last block. A delete must still work.
-    let fill = File::create(mount.join("fill")).unwrap();
+    // HFS+ frees the blocks of the failed write a little later.
+    let fill = (0..100).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        File::create(mount.join("fill")).ok()
+    });
+    let fill = fill.unwrap();
     for size in [1 << 16, 4096, 512, 1] {
         let mut at = fill.metadata().unwrap().len();
         while fill.write_at(&vec![1; size], at).is_ok_and(|n| n > 0) {

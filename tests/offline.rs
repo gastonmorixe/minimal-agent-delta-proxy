@@ -1,10 +1,13 @@
 //! `delta-proxy cache ...` as a real process with a temporary home.
 #[path = "../deploy/deploy_test.rs"]
 mod deploy;
+#[allow(dead_code)] // Each test file uses only a part.
 #[path = "../src/files.rs"]
 mod files;
+#[allow(dead_code)] // Each test file uses only a part.
 #[path = "../src/store.rs"]
 mod store;
+#[allow(dead_code)] // Each test file uses only a part.
 #[path = "../src/stores.rs"]
 mod stores;
 
@@ -187,8 +190,13 @@ fn running_proxy_refuses() {
     let mut proxy = Proxy(child.unwrap());
     let mut log = BufReader::new(proxy.0.stderr.take().unwrap()).lines();
     assert!(log.any(|l| l.unwrap().contains("listening on")));
-    // The server can change the store at its start, so compare from here.
+    // With disk off, the server deletes the store after its start (C3).
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while t.files() > 0 && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     let before = t.files();
+    assert_eq!(before, 0);
     for args in [&["status"][..], &RESET, &PURGE] {
         t.expect(args, &tenant("a"), 1, &["proxy is running", "Stop"]);
     }

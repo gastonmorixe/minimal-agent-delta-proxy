@@ -14,276 +14,124 @@ use crate::upstream::{normalize_allowed_host, normalize_upstream};
 
 pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
 pub const DEFAULT_MEDIA_TTL: Duration = Duration::from_secs(24 * 3600);
-#[cfg(test)]
-pub const DEFAULT_MEDIA_CAP_BYTES: usize = 256 * 1024 * 1024;
 const MIB: u64 = 1 << 20;
 
 #[derive(Clone, Debug)]
 pub struct LayerConfig {
     pub max_bytes: u64,
-    pub max_sessions: usize,
-    pub max_media: usize,
-    pub idle_secs: u64,
-    pub high_pct: u64,
-    pub low_pct: u64,
-    pub max_age_secs: Option<u64>,
-    pub max_entry_bytes: Option<u64>,
-    pub tenant_max_bytes: Option<u64>,
-    pub media_max_bytes: Option<u64>,
 }
 
+/// The cache settings (O3). With "disk" in `layers`, both layers are in use.
 #[derive(Clone, Debug)]
 pub struct CacheConfig {
     pub home: PathBuf,
     pub layers: Vec<String>,
-    pub promote: bool,
-    pub sweep_secs: u64,
     pub ram: LayerConfig,
     pub disk: LayerConfig,
     pub disk_path: PathBuf,
     pub min_free_bytes: u64,
-    pub checkpoint_bytes: u64,
 }
 
 impl Default for CacheConfig {
     fn default() -> Self {
-        let ram = LayerConfig {
-            max_bytes: 2048 * MIB,
-            max_sessions: 10000,
-            max_media: 50000,
-            idle_secs: 1800,
-            high_pct: 90,
-            low_pct: 75,
-            max_age_secs: None,
-            max_entry_bytes: None,
-            tenant_max_bytes: None,
-            media_max_bytes: None,
-        };
-        let disk = LayerConfig {
-            max_bytes: 5120 * MIB,
-            max_sessions: 50000,
-            max_media: 200000,
-            idle_secs: 86400,
-            low_pct: 80,
-            ..ram
-        };
         Self {
             home: PathBuf::new(),
-            layers: vec!["ram".into(), "disk".into()],
-            promote: true,
-            sweep_secs: 60,
-            ram,
-            disk,
+            layers: vec!["ram".into()],
+            ram: LayerConfig {
+                max_bytes: 2048 * MIB,
+            },
+            disk: LayerConfig {
+                max_bytes: 5120 * MIB,
+            },
             disk_path: "cache".into(),
             min_free_bytes: 1024 * MIB,
-            checkpoint_bytes: 64 * MIB,
         }
     }
 }
 
-/// Consume each known field once. Any remaining key is an error, including in disabled layers.
-struct Fields<'a> {
-    prefix: &'static str,
-    file: Map<String, Value>,
-    env: &'a dyn Fn(&str) -> Option<String>,
-}
-impl<'a> Fields<'a> {
-    fn child(&mut self, key: &str, prefix: &'static str) -> Result<Self, String> {
-        let file = match self.file.remove(key) {
-            None => Map::new(),
-            Some(Value::Object(m)) => m,
-            _ => return Err(format!("cache.{key} must be an object")),
-        };
-        Ok(Self {
-            prefix,
-            file,
-            env: self.env,
-        })
-    }
-    fn finish(self) -> Result<(), String> {
-        if let Some(key) = self.file.keys().next() {
-            return Err(format!("unknown {} field {key}", self.prefix));
-        }
-        Ok(())
-    }
-    fn get<T: serde::de::DeserializeOwned + std::str::FromStr>(
-        &mut self,
-        key: &str,
-    ) -> Result<Option<T>, String> {
-        let name = format!("{}_{}", self.prefix, key.to_ascii_uppercase());
-        let file = self.file.remove(key);
-        if let Some(raw) = (self.env)(&name) {
-            return raw.parse().map(Some).map_err(|_| format!("invalid {name}"));
-        }
-        file.map(|v| serde_json::from_value(v).map_err(|_| format!("invalid {name}")))
-            .transpose()
-    }
-    fn positive(&mut self, key: &str) -> Result<Option<u64>, String> {
-        match self.get(key)? {
-            Some(0) => Err(format!("{} {key} must be positive", self.prefix)),
-            n => Ok(n),
-        }
-    }
-    fn bytes(&mut self, key: &str) -> Result<Option<u64>, String> {
-        self.positive(key)?
-            .map(|n| {
-                n.checked_mul(MIB)
-                    .ok_or_else(|| format!("{} {key} overflow", self.prefix))
-            })
-            .transpose()
-    }
-    fn count(&mut self, key: &str, default: usize) -> Result<usize, String> {
-        let n = self.positive(key)?.unwrap_or(default as u64);
-        if n > isize::MAX as u64 {
-            return Err(format!("{} {key} overflow", self.prefix));
-        }
-        Ok(n as usize)
-    }
-    fn seconds(&mut self, key: &str) -> Result<Option<u64>, String> {
-        let n = self.positive(key)?;
-        if n.is_some_and(|v| {
-            std::time::Instant::now()
-                .checked_add(Duration::from_secs(v))
-                .is_none()
-        }) {
-            return Err(format!("{} {key} overflow", self.prefix));
-        }
-        Ok(n)
-    }
-    fn layer(mut self, defaults: LayerConfig) -> Result<LayerConfig, String> {
-        let layer = LayerConfig {
-            max_bytes: self.bytes("max_mib")?.unwrap_or(defaults.max_bytes),
-            max_sessions: self.count("max_sessions", defaults.max_sessions)?,
-            max_media: self.count("max_media", defaults.max_media)?,
-            idle_secs: self.seconds("idle_secs")?.unwrap_or(defaults.idle_secs),
-            high_pct: self.positive("high_pct")?.unwrap_or(defaults.high_pct),
-            low_pct: self.positive("low_pct")?.unwrap_or(defaults.low_pct),
-            max_age_secs: self.seconds("max_age_secs")?,
-            max_entry_bytes: self.bytes("max_entry_mib")?,
-            tenant_max_bytes: self.bytes("tenant_max_mib")?,
-            media_max_bytes: self.bytes("media_max_mib")?,
-        };
-        if layer.low_pct >= layer.high_pct || layer.high_pct >= 100 {
-            return Err(format!(
-                "{} requires 0 < low_pct < high_pct < 100",
-                self.prefix
-            ));
-        }
-        if [
-            layer.max_entry_bytes,
-            layer.tenant_max_bytes,
-            layer.media_max_bytes,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|cap| cap > layer.max_bytes)
-        {
-            return Err(format!("{} subcap exceeds max_mib", self.prefix));
-        }
-        self.finish()?;
-        Ok(layer)
-    }
+/// A MiB setting in bytes: env var, then file, then `default`.
+fn mib(
+    env: &dyn Fn(&str) -> Option<String>,
+    name: &str,
+    file: Option<Value>,
+    default: u64,
+) -> Result<u64, String> {
+    let n = match (env(name), file) {
+        (Some(raw), _) => raw.trim().parse().ok(),
+        (None, Some(v)) => v.as_u64(),
+        (None, None) => return Ok(default),
+    };
+    n.filter(|n| *n > 0)
+        .and_then(|n: u64| n.checked_mul(MIB))
+        .filter(|n| *n < 1 << 60)
+        .ok_or_else(|| format!("invalid {name}: a positive count of MiB is necessary"))
 }
 
 fn load_cache(
     home: &Path,
     env: &dyn Fn(&str) -> Option<String>,
-    file: Map<String, Value>,
-    legacy: Option<u64>,
+    mut file: Map<String, Value>,
     notes: &mut Vec<String>,
 ) -> Result<CacheConfig, String> {
-    let mut fields = Fields {
-        prefix: "CACHE",
-        file,
-        env,
+    let mut child = |key: &str| match file.remove(key) {
+        None => Ok(Map::new()),
+        Some(Value::Object(m)) => Ok(m),
+        _ => Err(format!("cache.{key} must be an object")),
     };
-    let defaults = CacheConfig::default();
-    let layer_file = fields.file.remove("layers");
-    let layers: Vec<String> = if let Some(s) = env("CACHE_LAYERS") {
-        s.split(',').map(|l| l.trim().to_owned()).collect()
-    } else if let Some(v) = layer_file {
-        serde_json::from_value(v).map_err(|_| "invalid cache.layers")?
-    } else {
-        notes.push("WARNING: no cache.layers choice. Using RAM only. Set cache.layers explicitly before enabling plaintext disk storage.".into());
+    let (mut ram, mut disk) = (child("ram")?, child("disk")?);
+    let list: Option<Vec<String>> = match (env("CACHE_LAYERS"), file.remove("layers")) {
+        (Some(s), _) => Some(s.split(',').map(|l| l.trim().into()).collect()),
+        (None, Some(v)) => Some(serde_json::from_value(v).map_err(|_| "invalid cache.layers")?),
+        (None, None) => None,
+    };
+    let list = list.unwrap_or_else(|| {
+        notes.push("no cache.layers: RAM only, a restart loses all sessions".into());
         vec!["ram".into()]
+    });
+    if list.is_empty() || list.iter().any(|l| l != "ram" && l != "disk") {
+        return Err("cache.layers must be [\"ram\"] or [\"ram\", \"disk\"]".into());
+    }
+    let on = list.iter().any(|l| l == "disk");
+    if on && list != ["ram", "disk"] {
+        notes.push("WARNING: cache.layers: disk always works behind ram, using ram,disk".into());
+    }
+    let layers: &[&str] = if on { &["ram", "disk"] } else { &["ram"] };
+    let d = CacheConfig::default();
+    let path = match (env("CACHE_DISK_PATH"), disk.remove("path")) {
+        (Some(p), _) | (None, Some(Value::String(p))) => p,
+        (None, None) => "cache".into(),
+        _ => return Err("invalid cache.disk.path".into()),
     };
-    if layers.is_empty()
-        || layers
-            .iter()
-            .enumerate()
-            .any(|(i, l)| !matches!(l.as_str(), "disk" | "ram") || layers[..i].contains(l))
-    {
-        return Err("cache.layers must list ram or disk or both, without repeats".into());
-    }
-    if fields
-        .get::<String>("on_disk_error")?
-        .is_some_and(|v| v != "require_disk")
-    {
-        return Err(
-            "cache.on_disk_error supports only require_disk. Volatile fallback is unavailable"
-                .into(),
-        );
-    }
-    let promote = fields.get("promote")?.unwrap_or(defaults.promote);
-    let sweep_secs = fields.seconds("sweep_secs")?.unwrap_or(defaults.sweep_secs);
-    let mut ram = fields.child("ram", "CACHE_RAM")?;
-    let mut disk = fields.child("disk", "CACHE_DISK")?;
-    fields.finish()?;
-    let old_env = env("MEDIA_CAP_MB");
-    let new_env = env("CACHE_RAM_MEDIA_MAX_MIB");
-    if (old_env.is_some() && new_env.is_some())
-        || (legacy.is_some() && ram.file.contains_key("media_max_mib"))
-    {
-        return Err(
-            "use only one spelling of media_cap_mb and cache.ram.media_max_mib at each level"
-                .into(),
-        );
-    }
-    if new_env.is_none() && (old_env.is_some() || legacy.is_some()) {
-        let value = match old_env {
-            Some(s) => s.parse::<u64>().map_err(|_| "invalid MEDIA_CAP_MB")?,
-            None => legacy.unwrap(),
-        };
-        ram.file.insert("media_max_mib".into(), value.into());
-        if !layers.iter().any(|l| l == "ram") {
-            notes.push("WARNING: disk-only mode ignores legacy MEDIA_CAP_MB / media_cap_mb".into())
+    let (max, free) = (disk.remove("max_mib"), disk.remove("min_free_mib"));
+    let cfg = CacheConfig {
+        home: home.into(),
+        layers: layers.iter().map(|l| l.to_string()).collect(),
+        ram: LayerConfig {
+            max_bytes: mib(
+                env,
+                "CACHE_RAM_MAX_MIB",
+                ram.remove("max_mib"),
+                d.ram.max_bytes,
+            )?,
+        },
+        disk: LayerConfig {
+            max_bytes: mib(env, "CACHE_DISK_MAX_MIB", max, d.disk.max_bytes)?,
+        },
+        disk_path: home::cache_path(home, &path)?,
+        min_free_bytes: mib(env, "CACHE_DISK_MIN_FREE_MIB", free, d.min_free_bytes)?,
+    };
+    for (prefix, rest) in [("cache", &file), ("cache.ram", &ram), ("cache.disk", &disk)] {
+        for key in rest.keys() {
+            notes.push(format!("WARNING: unknown field {prefix}.{key}, ignored"));
         }
     }
-    let raw = disk
-        .get::<String>("path")?
-        .unwrap_or_else(|| "cache".into());
-    let disk_path = home::cache_path(home, &raw)?;
-    let min_free_bytes = disk
-        .bytes("min_free_mib")?
-        .unwrap_or(defaults.min_free_bytes);
-    let checkpoint_bytes = disk
-        .bytes("checkpoint_mib")?
-        .unwrap_or(defaults.checkpoint_bytes);
-    let ram = ram.layer(defaults.ram)?;
-    let disk = disk.layer(defaults.disk)?;
-    // Reserve at least one additional MiB for a small turn and commit metadata.
-    if disk.max_bytes <= checkpoint_bytes || disk.max_bytes.checked_add(min_free_bytes).is_none() {
-        return Err(
-            "invalid cache.disk budget: reserve space for checkpoint, commit and free bytes".into(),
-        );
-    }
-    if layers.iter().any(|l| l == "disk") {
+    if on {
         notes.push(format!(
             "WARNING: plaintext session and media cache at {}",
-            disk_path.display()
-        ))
+            cfg.disk_path.display()
+        ));
     }
-    Ok(CacheConfig {
-        home: home.to_owned(),
-        layers,
-        promote,
-        sweep_secs,
-        ram,
-        disk,
-        disk_path,
-        min_free_bytes,
-        checkpoint_bytes,
-    })
+    Ok(cfg)
 }
 pub const DEFAULT_PORT: u16 = 8787;
 pub const DEFAULT_MAX_BODY_MB: usize = 90;
@@ -342,7 +190,8 @@ struct FileConfig {
     max_body_mb: Option<usize>,
     session_ttl_secs: Option<u64>,
     media_ttl_secs: Option<u64>,
-    media_cap_mb: Option<u64>,
+    /// Legacy: accepted, not used.
+    media_cap_mb: Option<Value>,
     #[serde(default)]
     cache: Map<String, Value>,
     upstream_idle_timeout_secs: Option<u64>,
@@ -485,7 +334,10 @@ pub fn load_config(
         .or(file.media_ttl_secs)
         .map(Duration::from_secs)
         .unwrap_or(DEFAULT_MEDIA_TTL);
-    let cache = load_cache(home, env, file.cache, file.media_cap_mb, &mut notes)?;
+    let cache = load_cache(home, env, file.cache, &mut notes)?;
+    if file.media_cap_mb.is_some() || env("MEDIA_CAP_MB").is_some() {
+        notes.push("media_cap_mb has no effect: cache.ram.max_mib limits all RAM".into());
+    }
     let upstream_idle_timeout = env_parse(env, "UPSTREAM_IDLE_TIMEOUT_SECS")
         .or(file.upstream_idle_timeout_secs)
         .filter(|s| *s > 0)
@@ -641,7 +493,10 @@ mod tests {
             Some("https://file.example/v1/chat/completions")
         );
         assert_eq!(cfg.max_body_mb, 3);
-        assert_eq!(cfg.cache.ram.media_max_bytes, Some(2 * MIB));
+        assert!(
+            notes.iter().any(|n| n.contains("media_cap_mb")),
+            "{notes:?}"
+        );
         assert_eq!(cfg.session_ttl, DEFAULT_SESSION_TTL);
         assert!(cfg.proxy_keys.is_empty());
         assert!(notes.iter().any(|n| n.contains("\"colour\"")), "{notes:?}");
@@ -675,7 +530,7 @@ mod tests {
         assert_eq!(port, DEFAULT_PORT);
         assert!(cfg.upstream_url.is_none());
         assert_eq!(cfg.max_body_mb, DEFAULT_MAX_BODY_MB);
-        assert_eq!(cfg.cache.ram.media_max_bytes, None);
+        assert_eq!(cfg.cache.ram.max_bytes, 2048 * MIB);
         assert_eq!(cfg.upstream_idle_timeout, Duration::from_secs(300));
         assert_eq!(cfg.upstream_total_timeout, Duration::from_secs(15 * 60));
         assert_eq!(cfg.max_response_bytes, 64 * 1024 * 1024);
@@ -684,26 +539,19 @@ mod tests {
     }
 
     #[test]
-    fn cache_rejects_invalid_input() {
+    fn o3_cache_rejects_invalid_values() {
         let home = test_home("invalid-cache");
         init_home(&home).unwrap();
         for bad in [
             r#"null"#,
             r#"{"layers":[]}"#,
-            r#"{"layers":["ram","ram"]}"#,
             r#"{"layers":["file"]}"#,
-            r#"{"bad":1}"#,
-            r#"{"ram":{"path":"a"}}"#,
-            r#"{"disk":{"low_pct":90}}"#,
-            r#"{"ram":{"high_pct":100}}"#,
+            r#"{"ram":1}"#,
             r#"{"ram":{"max_mib":18446744073709551615}}"#,
-            r#"{"sweep_secs":0}"#,
-            r#"{"ram":{"max_sessions":0}}"#,
-            r#"{"ram":{"tenant_max_mib":2049}}"#,
+            r#"{"ram":{"max_mib":0}}"#,
             r#"{"disk":{"path":"../escape"}}"#,
-            r#"{"disk":{"max_mib":64}}"#,
-            r#"{"on_disk_error":"allow_volatile"}"#,
-            r#"{"promote":"false"}"#,
+            r#"{"disk":{"path":7}}"#,
+            r#"{"disk":{"min_free_mib":"1"}}"#,
         ] {
             std::fs::write(home::config_path(&home), format!(r#"{{"cache":{bad}}}"#)).unwrap();
             assert!(load_config(&home, &no_env).is_err(), "{bad}");
@@ -712,50 +560,38 @@ mod tests {
     }
 
     #[test]
-    fn cache_upgrade_and_field_precedence() {
+    fn o3_cache_defaults_precedence_and_unknown_keys() {
         let home = test_home("upgrade-cache");
         init_home(&home).unwrap();
         let fresh = load_config(&home, &no_env).unwrap().0.cache;
         assert_eq!(fresh.layers, ["ram", "disk"]);
         assert_eq!(fresh.disk_path, home.join("cache"));
-        assert_eq!(fresh.ram.media_max_bytes, None);
+        // An existing home without a cache key stays RAM only.
         std::fs::remove_file(home::config_path(&home)).unwrap();
         init_home(&home).unwrap();
         assert_eq!(load_config(&home, &no_env).unwrap().0.cache.layers, ["ram"]);
-        std::fs::write(
-            home::config_path(&home),
-            r#"{"media_cap_mb":3,"cache":{"ram":{"idle_secs":8},"disk":{"path":"data"}}}"#,
-        )
-        .unwrap();
-        let legacy = load_config(&home, &no_env).unwrap().0.cache;
-        assert_eq!(legacy.layers, ["ram"]);
-        assert_eq!(legacy.ram.media_max_bytes, Some(3 * MIB));
-        let env = |key: &str| {
-            Some(
-                match key {
-                    "CACHE_LAYERS" => "disk,ram",
-                    "CACHE_RAM_MEDIA_MAX_MIB" => "9",
-                    "CACHE_PROMOTE" => "false",
-                    _ => return None,
-                }
-                .to_string(),
-            )
+        std::fs::write(home::config_path(&home), "{}").unwrap();
+        assert_eq!(load_config(&home, &no_env).unwrap().0.cache.layers, ["ram"]);
+        let old = r#"{"media_cap_mb":3,"cache":{"promote":true,
+            "ram":{"max_mib":5,"idle_secs":8},"disk":{"path":"data","max_mib":6,"low_pct":1}}}"#;
+        std::fs::write(home::config_path(&home), old).unwrap();
+        let (cfg, _, notes) = load_config(&home, &no_env).unwrap();
+        assert_eq!(cfg.cache.layers, ["ram"]);
+        for key in ["cache.promote", "cache.ram.idle_secs", "cache.disk.low_pct"] {
+            assert!(notes.iter().any(|n| n.contains(key)), "{key}: {notes:?}");
+        }
+        let env = |key: &str| match key {
+            "CACHE_LAYERS" => Some("disk,ram".to_string()),
+            "CACHE_RAM_MAX_MIB" => Some("9".into()),
+            "CACHE_DISK_MIN_FREE_MIB" => Some("7".into()),
+            _ => None,
         };
         let cfg = load_config(&home, &env).unwrap().0.cache;
-        assert_eq!(cfg.layers, ["disk", "ram"]);
-        assert_eq!(cfg.ram.idle_secs, 8);
-        assert_eq!(cfg.ram.media_max_bytes, Some(9 * MIB));
-        assert_eq!(cfg.disk.media_max_bytes, None);
+        assert_eq!(cfg.layers, ["ram", "disk"]);
+        assert_eq!(cfg.ram.max_bytes, 9 * MIB);
+        assert_eq!(cfg.disk.max_bytes, 6 * MIB);
+        assert_eq!(cfg.min_free_bytes, 7 * MIB);
         assert_eq!(cfg.disk_path, home.join("data"));
-        assert!(!cfg.promote);
-        let both = |k: &str| env(k).or_else(|| (k == "MEDIA_CAP_MB").then(|| "1".into()));
-        assert!(load_config(&home, &both).is_err());
-        std::fs::write(
-            home::config_path(&home),
-            r#"{"media_cap_mb":3,"cache":{"ram":{"media_max_mib":5}}}"#,
-        )
-        .unwrap();
-        assert!(load_config(&home, &no_env).is_err());
         std::fs::remove_dir_all(home).unwrap();
     }
 
