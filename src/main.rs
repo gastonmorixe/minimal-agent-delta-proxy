@@ -528,10 +528,14 @@ fn json_response(status: StatusCode, body: Value) -> Response {
 }
 
 fn conflict(code: &str, session: Option<&Session>) -> Response {
+    conflict_len(code, session.map(|s| s.messages.len()))
+}
+
+fn conflict_len(code: &str, length: Option<usize>) -> Response {
     let mut body = json!({"error": {"code": code, "type": "delta_conflict"}});
     // Never return prefix_hash: it is the only check on continue (S13).
-    if let Some(s) = session {
-        body["prefix_len"] = json!(s.messages.len());
+    if let Some(len) = length {
+        body["prefix_len"] = json!(len);
     }
     (StatusCode::CONFLICT, axum::Json(body)).into_response()
 }
@@ -787,7 +791,16 @@ async fn delta(
         .await
     {
         Ok(turn) => turn,
-        Err(cache::Error::Busy) => return conflict("turn_in_flight", None),
+        Err(cache::Error::Busy) => {
+            return match app
+                .cache
+                .committed_len(&target.tenant, &req.session_id)
+                .await
+            {
+                Ok(len) => conflict_len("turn_in_flight", Some(len)),
+                Err(e) => e.response(),
+            };
+        }
         Err(e) => return e.response(),
     };
     let mut full = vec![];
@@ -1120,9 +1133,18 @@ fn startup(env: &dyn Fn(&str) -> Option<String>) -> Result<(Config, u16), String
     Ok((cfg, port))
 }
 
+mod offline;
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "cache") {
+        if offline::run(&args[1..]).is_err() {
+            eprintln!("Cache operation failed. Check arguments, config, locks and store identity.");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.first().is_some_and(|a| a == "monitor") {
         if args.len() > 2 || args.get(1).is_some_and(|a| a != "--once") {
             eprintln!("Usage: delta-proxy monitor [--once]");
@@ -2264,6 +2286,14 @@ mod tests {
 
         let report = cache_report(&app).await;
         assert!(report.contains("media=2"), "{report}");
+        assert!(report.contains("images=2 files=0"), "{report}");
+        assert!(
+            report.contains(&format!(
+                "media_bytes={} media_cap_bytes={cap}",
+                url3.len() * 2
+            )),
+            "{report}"
+        );
         assert!(report.contains("evictions=1"), "{report}");
         assert!(app.cache.contains(mkey(&app, &sha1)).await);
         assert!(!app.cache.contains(mkey(&app, &sha2)).await);
@@ -2359,7 +2389,7 @@ mod tests {
             post(move || {
                 let n = count_srv.fetch_add(1, Ordering::SeqCst);
                 async move {
-                    if n == 0 {
+                    if n == 0 || n == 2 {
                         // Send HTTP 200 headers immediately, then stall forever with no body chunks.
                         let stalled =
                             futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
@@ -2414,6 +2444,16 @@ mod tests {
             "in_flight should be true while upstream is stalled"
         );
 
+        let url = format!("{base}/v1/delta/chat/completions");
+        let overlap = client
+            .post(&url)
+            .json(&delta_body("sess-stall", "overlap"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(overlap.status(), StatusCode::CONFLICT);
+        let body: Value = overlap.json().await.unwrap();
+        assert_eq!(body["prefix_len"], 0);
         // Client drops the response stream before receiving any body bytes.
         let stream = resp.bytes_stream();
         let dropped_at = Instant::now();
@@ -2452,6 +2492,18 @@ mod tests {
         let done2 = parse_delta_done(&r2.text().await.unwrap()).expect("delta.done on retry");
         assert_eq!(done2["turn_id"], "t2");
         assert_eq!(done2["prefix_len"], 2);
+        let mut next = delta_body("sess-stall", "t3");
+        next["prefix_len"] = json!(2);
+        next["prefix_hash"] = done2["prefix_hash"].clone();
+        let stalled = client.post(&url).json(&next).send().await.unwrap();
+        assert_eq!(stalled.status(), StatusCode::OK);
+        let overlap = client.post(&url).json(&next).send().await.unwrap();
+        assert_eq!(overlap.status(), StatusCode::CONFLICT);
+        let body: Value = overlap.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "turn_in_flight");
+        assert_eq!(body["prefix_len"], 2);
+        assert!(body.get("prefix_hash").is_none());
+        drop(stalled);
     }
 
     type Seen = Arc<Mutex<Vec<(String, HeaderMap)>>>;

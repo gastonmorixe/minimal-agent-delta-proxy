@@ -105,6 +105,14 @@ The default directory is `$DELTA_PROXY_HOME/cache`. Relative paths start at the 
 
 These are configured budgets, not process limits. Do not rely on exact accounting, scheduled cleanup or automatic recovery from disk faults. For a clean start, stop the old process, use a new private home and store, and have clients resend. This does not erase the old data. Do not edit `HEAD` or restore old files over a live cache. See [architecture](docs/ARCHITECTURE.md#cache-configuration-and-limits) for gaps.
 
+## Offline cache commands
+
+Stop the proxy. Set `DELTA_PROXY_HOME` to its absolute, physical home path (mode `0700`). Use the same disk path and enable the disk layer. Each command requires exclusive access to both the home and the store. Missing or inconsistent identities stop the command. No command creates a store.
+
+- `delta-proxy cache status` reports the identity state, generation, indexed session and media counts, payload bytes and disk limit. It does not verify payloads.
+- `delta-proxy cache purge --tenant-stdin --confirm` reads one resolved tenant ID from a private pipe, not an argument. Supply the 64 lowercase hex digits of SHA-256 over the normalized upstream URL, a newline and the client's Authorization header bytes (empty if absent). Do not supply credentials. This removes both sessions and standalone media for that tenant in the active generation. If a batch fails, retry before restart.
+- `delta-proxy cache reset --confirm` discards all tenants and starts an empty generation. Use it to return from RAM-only mode. If status shows `resetting`, repeat the confirmed reset to finish the change. A reset does not securely erase old files or backups.
+
 ## Environment Variables
 
 | Name | Default | Meaning |

@@ -76,6 +76,14 @@ pub fn sync_file(file: &File) -> io::Result<()> {
     file.sync_all()?;
     Ok(())
 }
+#[cfg(any(target_os = "linux", test))]
+fn supported_linux_storage(kind: u32) -> bool {
+    // ext, XFS, btrfs, ZFS and f2fs. Never infer durability from an overlay.
+    matches!(
+        kind,
+        0xef53 | 0x58465342 | 0x9123683e | 0x2fc12fc1 | 0xf2f52010
+    )
+}
 fn volume(file: &File) -> io::Result<(u64, u64)> {
     let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: fstatfs writes info on success. The descriptor remains open.
@@ -88,11 +96,9 @@ fn volume(file: &File) -> io::Result<(u64, u64)> {
     #[cfg(target_os = "macos")]
     require(info.f_flags & libc::MNT_LOCAL as u32 != 0)?;
     #[cfg(target_os = "linux")]
-    // ext, XFS, btrfs, tmpfs, overlay, ZFS and f2fs. Reject unknown mounts.
-    require(matches!(
-        info.f_type as u32,
-        0xef53 | 0x58465342 | 0x9123683e | 0x01021994 | 0x794c7630 | 0x2fc12fc1 | 0xf2f52010
-    ))?;
+    require(supported_linux_storage(info.f_type as u32))?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    require(false)?;
     let block = info.f_bsize as u64;
     require(block.is_power_of_two())?;
     Ok((block, (info.f_bavail as u64).saturating_mul(block)))
@@ -111,7 +117,7 @@ fn directory(path: &Path, create: bool) -> io::Result<()> {
         Err(e) => Err(e),
     }
 }
-fn root_path(path: &Path) -> io::Result<PathBuf> {
+fn root_path(path: &Path, create: bool) -> io::Result<PathBuf> {
     require(
         !path.as_os_str().is_empty()
             && !path.components().any(|c| matches!(c, Component::ParentDir)),
@@ -143,7 +149,7 @@ fn root_path(path: &Path) -> io::Result<PathBuf> {
                     || m.uid() == 0 && m.mode() & 0o002 == 0),
         )?;
     }
-    directory(&root, true)?;
+    directory(&root, create)?;
     Ok(root)
 }
 fn load(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
@@ -204,25 +210,58 @@ pub struct Disk {
     retired: Vec<PathBuf>,
     garbage: VecDeque<PathBuf>,
     uncertain: bool,
+    #[cfg(test)]
+    fail_after_head: bool,
 }
 
 impl Disk {
     #[cfg(test)]
     pub fn open(root: &Path, max_bytes: u64) -> io::Result<Self> {
-        Self::open_with_limits(root, max_bytes, 0, 64 << 20)
+        let expected = Self::load_head(root).ok().map(|h| h.generation);
+        Self::open_with_limits(root, max_bytes, 0, 64 << 20, expected)
     }
     pub fn open_with_limits(
         root: &Path,
         max: u64,
         min_free: u64,
         replay_limit: u64,
+        expected_generation: Option<u64>,
     ) -> io::Result<Self> {
-        let root = root_path(root)?;
+        let mut disk = Self::open_checked(root, max, min_free, replay_limit, expected_generation)?;
+        disk.cleanup()?;
+        disk.reserve(0)?;
+        Ok(disk)
+    }
+    pub fn open_offline(
+        root: &Path,
+        max: u64,
+        min_free: u64,
+        replay_limit: u64,
+        expected_generation: u64,
+    ) -> io::Result<Self> {
+        Self::open_checked(root, max, min_free, replay_limit, Some(expected_generation))
+    }
+    pub fn drain_garbage(&mut self) -> io::Result<()> {
+        self.check()?;
+        while !self.garbage.is_empty() {
+            self.cleanup()?;
+        }
+        Ok(())
+    }
+    fn open_checked(
+        root: &Path,
+        max: u64,
+        min_free: u64,
+        replay_limit: u64,
+        expected_generation: Option<u64>,
+    ) -> io::Result<Self> {
+        let root = root_path(root, expected_generation.is_none())?;
         let (block, available) = volume(&File::open(&root)?)?;
         if max < block * 18 || replay_limit == 0 {
             return Err(full());
         }
-        let fresh = fs::read_dir(&root)?.next().is_none();
+        let fresh = fs::read_dir(&root)?.next().transpose()?.is_none();
+        require(fresh == expected_generation.is_none())?;
         if fresh && available < min_free.checked_add(10 * block).ok_or_else(full)? {
             return Err(full());
         }
@@ -251,7 +290,9 @@ impl Disk {
                 tail: String::new(),
             }
         } else {
-            Self::load_head(&root)?
+            let existing = Self::load_head(&root)?;
+            require(Some(existing.generation) == expected_generation)?;
+            existing
         };
         let mut disk = Self {
             root,
@@ -267,6 +308,8 @@ impl Disk {
             retired: vec![],
             garbage: VecDeque::new(),
             uncertain: false,
+            #[cfg(test)]
+            fail_after_head: false,
         };
         if fresh {
             disk.used = 2 * block;
@@ -276,8 +319,6 @@ impl Disk {
             disk.recover()?
         }
         disk.inventory()?;
-        disk.cleanup()?;
-        disk.reserve(0)?;
         Ok(disk)
     }
     fn load_head(root: &Path) -> io::Result<Head> {
@@ -524,7 +565,6 @@ impl Disk {
             live.insert(self.payload(k, r.revision)?);
         }
         live.extend(self.retired.iter().cloned());
-        let base = self.base();
         let mut stack = vec![self.root.clone()];
         self.used = self.charge(&fs::symlink_metadata(&self.root)?);
         let device = self.lock.metadata()?.dev();
@@ -535,9 +575,23 @@ impl Disk {
                 private(&m)?;
                 require(m.dev() == device)?;
                 self.used = self.used.checked_add(self.charge(&m)).ok_or_else(full)?;
+                let first = path
+                    .strip_prefix(&self.root)
+                    .map_err(|_| invalid())?
+                    .iter()
+                    .next()
+                    .ok_or_else(invalid)?;
+                let base = self.root.join(first);
                 if m.is_dir() {
+                    let generation = first
+                        .to_str()
+                        .and_then(|s| s.strip_prefix('g'))
+                        .filter(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .ok_or_else(invalid)?;
                     require(
-                        path.starts_with(&base)
+                        generation > 0
+                            && generation <= self.generation().saturating_add(1)
                             && path.strip_prefix(&base).unwrap().components().count() <= 5,
                     )?;
                     stack.push(path)
@@ -636,7 +690,11 @@ impl Disk {
             fs::rename(&tmp, path)?;
             self.used = self.used + charge - old;
             if head {
-                self.uncertain = true
+                self.uncertain = true;
+                #[cfg(test)]
+                if self.fail_after_head {
+                    return Err(full());
+                }
             }
             sync_dir(parent)?;
             self.adjust_directory(parent, before)?;
@@ -644,6 +702,10 @@ impl Disk {
             self.uncertain = false;
             Ok(())
         })();
+        if self.uncertain {
+            // HEAD moved. The caller must stop serving cached state until recovery.
+            return Err(io::Error::other("uncertain cache commit"));
+        }
         if result.is_err() && tmp.try_exists()? {
             self.used += self.charge(&f.metadata()?);
             self.garbage.push_back(tmp)
@@ -656,7 +718,37 @@ impl Disk {
         self.head = next;
         Ok(())
     }
-    fn checkpoint(&mut self) -> io::Result<()> {
+    pub fn reset(&mut self) -> io::Result<u64> {
+        self.check()?;
+        require(json(&Self::load_head(&self.root)?)? == json(&self.head)?)?;
+        let generation = self.generation().checked_add(1).ok_or_else(invalid)?;
+        let data = format!("[{generation},0,\"\"]\n");
+        let next = Head {
+            format: 1,
+            generation,
+            index: 1,
+            checkpoint: 0,
+            sequence: 0,
+            tail: String::new(),
+            index_digest: digest(data.as_bytes()),
+        };
+        self.reserve(5 * self.block)?;
+        let index = self
+            .root
+            .join(format!("g{generation:020}/index/{:020}.jsonl", next.index));
+        self.publish(&index, data.as_bytes())?;
+        self.switch(next)?;
+        self.records.clear();
+        self.retired.clear();
+        self.replay_bytes = 0;
+        // Reopen inventories the old generation for bounded cleanup after marker update.
+        Ok(generation)
+    }
+    pub fn checkpoint(&mut self) -> io::Result<()> {
+        self.check()?;
+        if self.head.index != 0 {
+            require(json(&Self::load_head(&self.root)?)? == json(&self.head)?)?;
+        }
         let mut next = self.head.clone();
         next.index = next.index.checked_add(1).ok_or_else(invalid)?;
         next.checkpoint = next.sequence;
@@ -827,6 +919,79 @@ mod tests {
         format!("{kind}:{}:{}", "a".repeat(64), "b".repeat(64))
     }
     #[test]
+    fn linux_storage_allowlist() {
+        for kind in [0x01021994, 0x794c7630, 0x6969, 0, u32::MAX] {
+            assert!(!supported_linux_storage(kind));
+        }
+        for kind in [0xef53, 0x58465342, 0x9123683e, 0x2fc12fc1, 0xf2f52010] {
+            assert!(supported_linux_storage(kind));
+        }
+    }
+    #[test]
+    fn uncertain_head_blocks_operations_until_recovery() -> io::Result<()> {
+        let Temp(ref root) = Temp::new();
+        let mut disk = Disk::open(root, MAX)?;
+        let generation = disk.generation();
+        let s = key('s');
+        disk.fail_after_head = true;
+        let error = disk
+            .commit(vec![(s.clone(), vec![42], 1, 20)], vec![], vec![])
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(disk.uncertain);
+        assert!(disk.read(&s).is_err());
+        assert!(disk.cleanup().is_err());
+        assert!(disk.commit(vec![], vec![], vec![]).is_err());
+        drop(disk);
+        let recovered = Disk::open_with_limits(root, MAX, 0, MAX, Some(generation))?;
+        assert_eq!(recovered.read(&s)?, [42]);
+        Ok(())
+    }
+    #[test]
+    fn identity_required_before_cleanup() -> io::Result<()> {
+        let Temp(ref root) = Temp::new();
+        let disk = Disk::open(root, MAX)?;
+        let generation = disk.generation();
+        let pending = root.join(".pending");
+        fs::copy(root.join("HEAD"), &pending)?;
+        drop(disk);
+        for expected in [None, Some(generation + 1)] {
+            assert!(Disk::open_with_limits(root, MAX, 0, MAX, expected).is_err());
+            assert!(pending.exists());
+        }
+        let mut offline = Disk::open_offline(root, MAX, 0, MAX, generation)?;
+        assert!(pending.exists());
+        offline.drain_garbage()?;
+        assert!(!pending.exists());
+        Ok(())
+    }
+    #[test]
+    fn reset_retains_lock_and_publishes_empty_generation() -> io::Result<()> {
+        let Temp(ref root) = Temp::new();
+        let mut disk = Disk::open(root, MAX)?;
+        let old = disk.generation();
+        let s = key('s');
+        disk.commit(vec![(s.clone(), vec![1], 1, 20)], vec![], vec![])?;
+        let payload = disk.payload(&s, 1)?;
+        let next = disk.reset()?;
+        assert_eq!(next, old + 1);
+        assert!(disk.entries().is_empty());
+        assert!(Disk::open_offline(root, MAX, 0, MAX, next).is_err());
+        drop(disk);
+        assert!(Disk::open_offline(root, MAX, 0, MAX, old).is_err());
+        let mut reopened = Disk::open_offline(root, MAX, 0, MAX, next)?;
+        assert_eq!(reopened.head.sequence, 0);
+        assert_eq!(
+            reopened.read(&s).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        reopened.drain_garbage()?;
+        assert!(!payload.exists());
+        reopened.commit(vec![(s.clone(), vec![2], 1, 20)], vec![], vec![])?;
+        assert_eq!(reopened.read(&s)?, [2]);
+        Ok(())
+    }
+    #[test]
     fn restart_rotation_and_integrity() -> io::Result<()> {
         let Temp(ref root) = Temp::new();
         let mut disk = Disk::open(root, MAX)?;
@@ -905,7 +1070,7 @@ mod tests {
     #[test]
     fn lock_replacement_and_free_space() -> io::Result<()> {
         let Temp(ref root) = Temp::new();
-        assert!(Disk::open_with_limits(root, MAX, u64::MAX, MAX).is_err());
+        assert!(Disk::open_with_limits(root, MAX, u64::MAX, MAX, None).is_err());
         assert!(!root.join("LOCK").exists());
         let mut disk = Disk::open(root, MAX)?;
         fs::rename(root.join("LOCK"), root.join("old"))?;

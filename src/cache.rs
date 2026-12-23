@@ -67,10 +67,11 @@ mod tests {
         cfg.layers = vec!["ram".into()];
         assert!(store(&cfg).is_err());
         drop(disk);
+        let id = fs::read_to_string(home.join("cache.identity")).unwrap();
         drop(store(&cfg).unwrap());
         assert_eq!(
             fs::read_to_string(home.join("cache.identity")).unwrap(),
-            "retired"
+            format!("retired:{id}")
         );
         cfg.layers = vec!["disk".into()];
         assert!(store(&cfg).is_err());
@@ -161,8 +162,14 @@ pub struct Turn {
     revision: u64,
     resume: bool,
 }
+fn is_image(url: &[u8]) -> bool {
+    url.get(..11)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:image/"))
+}
 #[derive(Clone, Copy)]
 struct Meta {
+    image: Option<bool>,
+    prefix_len: Option<usize>,
     size: u64,
     born: u64,
     used: u64,
@@ -180,6 +187,8 @@ impl Meta {
             used,
             expiry,
             version: 0,
+            image: None,
+            prefix_len: None,
         }
     }
 }
@@ -343,8 +352,10 @@ fn store(c: &CacheConfig) -> io::Result<(Option<Disk>, Option<fs::File>)> {
         crate::disk::sync_dir(&c.home)
     };
     if !enabled {
-        if old.is_some() {
-            publish("retired")?;
+        if let Some(id) = old {
+            if !id.starts_with("retired:") && !id.starts_with("resetting:") {
+                publish(&format!("retired:{id}"))?;
+            }
         }
         return Ok((None, Some(home)));
     }
@@ -354,11 +365,20 @@ fn store(c: &CacheConfig) -> io::Result<(Option<Disk>, Option<fs::File>)> {
             return Err(io::Error::other("missing store"));
         }
     }
+    let expected = old
+        .as_ref()
+        .map(|id| {
+            id.strip_prefix(&format!("{path}:"))
+                .and_then(|n| n.parse::<u64>().ok())
+                .ok_or_else(|| io::Error::other("invalid identity"))
+        })
+        .transpose()?;
     let disk = Disk::open_with_limits(
         &c.disk_path,
         c.disk.max_bytes,
         c.min_free_bytes,
         c.checkpoint_bytes,
+        expected,
     )?;
     let identity = format!("{path}:{}", disk.generation());
     if let Some(id) = old {
@@ -530,6 +550,7 @@ impl State {
                 {
                     return Err(Error::Unavailable);
                 }
+                self.index.entries.get_mut(sid).unwrap().prefix_len = Some(s.prefix_len);
                 t.revision = s.revision;
                 t.session = Some(s);
             }
@@ -553,11 +574,14 @@ impl State {
             if sha256_hex(&raw) != hash {
                 return Err(Error::Unavailable);
             }
+            if !t.uploads.contains_key(&k) {
+                self.index.entries.get_mut(&k).unwrap().image = Some(is_image(url.as_bytes()));
+            }
             t.media.insert(hash, url);
         }
         Ok(t)
     }
-    fn commit(&mut self, mut t: Turn, session: Vec<u8>) -> Result<bool> {
+    fn commit(&mut self, mut t: Turn, session: Vec<u8>, prefix_len: usize) -> Result<bool> {
         self.sweep()?;
         let now = self.now();
         let sid = &t.guard.keys[0];
@@ -582,6 +606,7 @@ impl State {
                 return Err(Error::Unavailable);
             }
             m.version = old.version;
+            m.image = old.image;
             touches.push((k.clone(), m.expiry));
             meta.insert(k.clone(), m);
         }
@@ -599,6 +624,11 @@ impl State {
                 c,
             );
             m.version = seq;
+            if k == *sid {
+                m.prefix_len = Some(prefix_len);
+            } else {
+                m.image = Some(is_image(&t.uploads[&k]));
+            }
             if m.expiry <= now {
                 return Err(Error::Unavailable);
             }
@@ -717,6 +747,27 @@ impl Cache {
             .map_err(|_| Error::Unavailable)?;
         rx.await.map_err(|_| Error::Unavailable)?
     }
+    pub async fn committed_len(&self, tenant: &str, id: &str) -> Result<usize> {
+        let sid = key(tenant, "s", id);
+        self.run(move |s| {
+            if s.bad {
+                return Err(Error::Unavailable);
+            }
+            let Some(meta) = s.index.entries.get(&sid) else {
+                return Ok(0);
+            };
+            if let Some(n) = meta.prefix_len {
+                return Ok(n);
+            }
+            // A cold replacement can have an unloaded prior revision.
+            let Some(data) = s.read(&sid)? else {
+                return Ok(0);
+            };
+            let session: Session = serde_json::from_slice(&data).map_err(|_| Error::Unavailable)?;
+            Ok(session.messages.len())
+        })
+        .await
+    }
     pub fn reserve(&self, sid: String, mut keys: Vec<String>) -> Result<Guard> {
         let mut p = self.pins.lock().unwrap();
         if p.contains_key(&sid) {
@@ -804,7 +855,7 @@ impl Cache {
                 revision: t.revision.checked_add(1).ok_or(Error::Unavailable)?,
             };
             let data = serde_json::to_vec(&snapshot).map_err(|_| Error::Capacity)?;
-            let result = s.commit(t, data);
+            let result = s.commit(t, data, snapshot.prefix_len);
             s.stats.micros = start.elapsed().as_micros();
             if result.is_ok() {
                 s.stats.commits += 1;
@@ -821,8 +872,22 @@ impl Cache {
             .is_ok_and(|r| r.unwrap_or(false))
     }
     pub async fn report(&self) -> String {
-        self.run(|s|{let now=s.now();let media=s.index.entries.iter().filter(|(k,m)|k.starts_with('m')&&m.expiry>now).count();let sessions=s.index.entries.values().filter(|m|m.expiry>now).count()-media;let a=&s.stats;
- Ok(format!("sessions={sessions} media={media} layers={} ready={} durable={} bytes={} cap_bytes={} ram_bytes={} hits={} misses={} evictions={} expiries={} disk_reads={} promotions={} bypasses={} commits={} failures={} last_commit_us={}",s.cfg.layers.join(","),!s.bad,s.disk.is_some(),s.index.bytes,s.limits().max_bytes,if s.disk.is_some(){s.ram.bytes}else{s.index.bytes},a.hits,a.misses,a.evictions,a.expiries,a.reads,a.promotions,a.bypasses,a.commits,a.failures,a.micros))}).await.unwrap_or_else(|_|"ready=false".into())
+        self.run(|s| {
+            let now=s.now();
+            let (mut sessions,mut images,mut files,mut unknown,mut media_bytes)=(0usize,0usize,0usize,0usize,0u64);
+            for (key,m) in &s.index.entries {
+                if m.expiry<=now {continue;}
+                if key.starts_with('s'){sessions+=1;continue;}
+                media_bytes+=m.size;
+                match m.image {Some(true)=>images+=1,Some(false)=>files+=1,None=>unknown+=1}
+            }
+            let media=images+files+unknown;
+            let limit=s.limits();
+            let cap=limit.media_max_bytes.unwrap_or(limit.max_bytes);
+            let a=&s.stats;
+            let ram=if s.disk.is_some(){s.ram.bytes}else{s.index.bytes};
+            Ok(format!("sessions={sessions} media={media} images={images} files={files} unknown={unknown} media_bytes={media_bytes} media_cap_bytes={cap} ram_media_cap_bytes={} layers={} ready={} durable={} bytes={} cap_bytes={} ram_bytes={ram} hits={} misses={} evictions={} expiries={} disk_reads={} promotions={} bypasses={} commits={} failures={} last_commit_us={}",s.cfg.ram.media_max_bytes.unwrap_or(s.cfg.ram.max_bytes),s.cfg.layers.join(","),!s.bad,s.disk.is_some(),s.index.bytes,limit.max_bytes,a.hits,a.misses,a.evictions,a.expiries,a.reads,a.promotions,a.bypasses,a.commits,a.failures,a.micros))
+        }).await.unwrap_or_else(|_|"ready=false".into())
     }
 }
 #[cfg(test)]
