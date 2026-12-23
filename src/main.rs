@@ -8,7 +8,8 @@
 //! Endpoints:
 //! - `GET /healthz`: health check.
 //! - `POST /v1/chat/completions`: plain passthrough to the upstream.
-//! - `POST /v1/delta/chat/completions`: delta envelope (see RESEARCH.md).
+//! - `POST /v1/delta/chat/completions`: delta envelope (see
+//!   `docs/ARCHITECTURE.md`).
 //!
 //! The proxy works with any OpenAI-compatible provider and credential.
 //!
@@ -32,10 +33,11 @@
 //! `$HOME/.minimal-agent/delta-proxy/`. Files are JSONC (comments and
 //! trailing commas allowed). Invalid JSONC: the proxy does not start.
 //! - `config.jsonc` (0600): `port`, `default_upstream_url`, `upstream_key`,
-//!   `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `media_cap_mb`,
+//!   `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `cache`,
 //!   `upstream_idle_timeout_secs`, `upstream_total_timeout_secs`,
 //!   `max_response_mb`, `upstream_allow_private_hosts`.
 //!   Precedence: env var, then config.jsonc, then default. Unknown field: warning.
+//!   The old field `media_cap_mb` is accepted but has no effect.
 //! - `keys/proxy-keys.jsonc` (0600):
 //!   `{"keys": [{"name": "laptop", "key": "<hex>", "enabled": true}]}`.
 //!   `enabled` defaults to true. `name` is for logs only.
@@ -79,8 +81,10 @@ mod upstream;
 mod version;
 
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{self, Write};
+use std::pin::Pin;
 use std::sync::{mpsc, Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
@@ -97,7 +101,8 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::future::IntoFuture;
+use std::future::{Future, IntoFuture};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 #[cfg(test)]
 use tokio::sync::Mutex;
 
@@ -372,9 +377,12 @@ async fn upstream_status_error(r: reqwest::Response, secret: Option<&str>) -> Re
         StatusCode::BAD_GATEWAY
     };
     let retry_after = r.headers().get("retry-after").cloned();
+    let query = r.url().query().map(str::to_string);
     let body = read_capped(r, MAX_ERROR_BODY_BYTES, ERROR_BODY_READ_TIME).await;
     let n = upstream.as_u16();
     let (code, message) = provider_error(&body, n, secret);
+    // The provider can repeat its URL, and the query can hold a key.
+    let message = redact(&message, query.as_deref());
     log(&format!("upstream returned {n}"));
     let mut resp = json_response(
         status,
@@ -1069,6 +1077,14 @@ fn build_http_client(cfg: &Config, lookup: Lookup, guard: bool) -> reqwest::Clie
         .expect("http client")
 }
 
+/// Scheme, host and path only: the user part and the query can hold a key.
+fn public_url(url: &str) -> String {
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return "(invalid URL)".into();
+    };
+    format!("{}{}", u.origin().ascii_serialization(), u.path())
+}
+
 /// Resolve the home dir, make its layout, and load the config. Prints each
 /// startup note. Never prints a key value.
 fn startup(env: &dyn Fn(&str) -> Option<String>) -> Result<(Config, u16, std::fs::File), String> {
@@ -1084,7 +1100,7 @@ fn startup(env: &dyn Fn(&str) -> Option<String>) -> Result<(Config, u16, std::fs
     let lock = cache::lock_home(&cfg.cache.home, Duration::from_secs(30))
         .map_err(|e| format!("cannot lock {}: {e}", home_dir.display()))?;
     if let Some(u) = &cfg.upstream_url {
-        eprintln!("delta-proxy: default upstream {u}");
+        eprintln!("delta-proxy: default upstream {}", public_url(u));
     }
     Ok((cfg, port, lock))
 }
@@ -1101,6 +1117,96 @@ async fn stop_signal() {
     }
 }
 
+/// The longest time that a client can take no bytes of a reply.
+const SEND_LIMIT: Duration = Duration::from_secs(120);
+
+fn send_limit() -> Duration {
+    #[cfg(debug_assertions)] // For the stalled client test.
+    if let Some(ms) = std::env::var("DELTA_PROXY_SEND_LIMIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    SEND_LIMIT
+}
+
+/// Accepts connections with a limit for each write. Without it, a client that
+/// stops reading but stays connected holds its turn and its session forever.
+/// At the limit the connection closes, as if the client had left.
+struct LimitedListener(tokio::net::TcpListener, Duration);
+impl axum::serve::Listener for LimitedListener {
+    type Io = LimitedStream;
+    type Addr = std::net::SocketAddr;
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (io, addr) = axum::serve::Listener::accept(&mut self.0).await;
+        let (limit, stall) = (self.1, None);
+        (LimitedStream { io, limit, stall }, addr)
+    }
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+struct LimitedStream {
+    io: tokio::net::TcpStream,
+    limit: Duration,
+    /// Runs while the socket takes no bytes.
+    stall: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+impl LimitedStream {
+    fn check<T>(&mut self, cx: &mut Context, out: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if out.is_ready() {
+            self.stall = None;
+            return out;
+        }
+        let limit = self.limit;
+        let stall = self
+            .stall
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        stall.as_mut().poll(cx).map(|()| {
+            log("a client took no bytes: connection closed");
+            Err(io::ErrorKind::TimedOut.into())
+        })
+    }
+}
+impl AsyncRead for LimitedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context,
+        buf: &mut ReadBuf,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+impl AsyncWrite for LimitedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let out = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.check(cx, out)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context,
+        bufs: &[io::IoSlice],
+    ) -> Poll<io::Result<usize>> {
+        let out = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.check(cx, out)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+    // TCP has no buffer here, so these two never wait.
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
 /// Serve until `stop`. Then refuse new turns, wait for the active turns, then
 /// for the unsaved entries, and return the last log line (O2).
 async fn serve(
@@ -1114,6 +1220,7 @@ async fn serve(
         log("stopping: no new turns");
         let _ = tx.send(());
     };
+    let listener = LimitedListener(listener, send_limit());
     let server = axum::serve(listener, build_router(app.clone())).with_graceful_shutdown(signal);
     let limit = async {
         // An error means that the server ended: its own arm wins then.
@@ -1128,6 +1235,14 @@ async fn serve(
     let (sessions, bytes) = app.cache.flush(Duration::from_secs(15)).await;
     format!("stopped: lost active_turns={turns} unsaved_sessions={sessions} unsaved_bytes={bytes}")
 }
+
+const USAGE: &str = "\
+Usage:
+  delta-proxy                            Start the server
+  delta-proxy monitor [--once]           Show the running server
+  delta-proxy cache status|purge|reset   Show or delete the stored sessions
+  delta-proxy version [--json]           Show the version
+  delta-proxy help                       Show this text";
 
 #[tokio::main]
 async fn main() {
@@ -1150,9 +1265,24 @@ async fn main() {
         }
         return;
     }
-    if let Some(out) = version::output_for(&args, &version::BUILD) {
+    let known = |list: &[&str]| args.first().is_some_and(|a| list.contains(&a.as_str()));
+    if known(&["--help", "-h", "help"]) {
+        println!("{USAGE}");
+        return;
+    }
+    let plain = args
+        .get(1..)
+        .unwrap_or_default()
+        .iter()
+        .all(|a| a == "--json");
+    if let Some(out) = version::output_for(&args, &version::BUILD).filter(|_| plain) {
         println!("{out}");
         return;
+    }
+    // A typing error must not start a server on the live home.
+    if !args.is_empty() {
+        eprintln!("{USAGE}");
+        std::process::exit(2);
     }
 
     let env = |k: &str| std::env::var(k).ok();
@@ -1166,7 +1296,13 @@ async fn main() {
 
     // The port opens before the store, so a slow disk does not delay it (O1).
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!("delta-proxy: cannot open port {port} on 127.0.0.1: {e}");
+            std::process::exit(1);
+        }
+    };
     let store = cache::open_store(&cfg.cache);
     let app = Arc::new(App::new(cfg, system_lookup(), store).expect("disk thread"));
     if let Err(e) = monitor::start(app.clone()) {
