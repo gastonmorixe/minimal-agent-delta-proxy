@@ -309,6 +309,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http-body",
+ "libc",
  "ratatui",
  "reqwest",
  "serde",

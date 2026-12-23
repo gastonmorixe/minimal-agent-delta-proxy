@@ -232,11 +232,6 @@ pub fn tenant_id(upstream_url: &str, authorization: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-/// Key for the session map and the media cache, scoped by tenant.
-pub fn scoped_key(tenant: &str, key: &str) -> String {
-    format!("{tenant}:{key}")
-}
-
 /// Where and how to forward one request.
 pub struct Target {
     pub url: String,

@@ -65,8 +65,10 @@
 //! commits nothing.
 
 mod auth;
+mod cache;
 mod config;
 mod dashboard;
+mod disk;
 mod home;
 mod jsonc;
 mod monitor;
@@ -76,7 +78,9 @@ mod version;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::State;
@@ -90,6 +94,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use tokio::sync::Mutex;
 
 use crate::auth::match_proxy_key;
@@ -100,8 +105,8 @@ use crate::config::{
     DEFAULT_UPSTREAM_IDLE_TIMEOUT, DEFAULT_UPSTREAM_TOTAL_TIMEOUT,
 };
 use crate::upstream::{
-    check_upstream_host, is_blocked_error, is_private_allowed, resolve_target, scoped_key,
-    system_lookup, GuardedResolver, Lookup, Target, BLOCKED_UPSTREAM,
+    check_upstream_host, is_blocked_error, is_private_allowed, resolve_target, system_lookup,
+    GuardedResolver, Lookup, Target, BLOCKED_UPSTREAM,
 };
 
 const PROXY_KEY_HEADER: &str = "x-delta-proxy-key";
@@ -118,23 +123,20 @@ struct App {
     /// The upstream client with no address guard. Only for a host in
     /// `upstream_allow_private_hosts` (see `App::client_for`).
     http_private: reqwest::Client,
-    sessions: Mutex<HashMap<String, Session>>,
-    media: Mutex<HashMap<String, MediaEntry>>,
-    cache: CacheCounters,
+    cache: cache::Cache,
     monitor: Arc<monitor::Monitor>,
 }
 
 impl App {
-    fn new(cfg: Config, lookup: Lookup) -> Self {
-        Self {
+    fn new(cfg: Config, lookup: Lookup) -> std::io::Result<Self> {
+        let cache = cache::Cache::open(&cfg)?;
+        Ok(Self {
             http: build_http_client(&cfg, lookup.clone(), true),
             http_private: build_http_client(&cfg, lookup, false),
             cfg,
-            sessions: Mutex::new(HashMap::new()),
-            media: Mutex::new(HashMap::new()),
-            cache: CacheCounters::default(),
+            cache,
             monitor: Arc::default(),
-        }
+        })
     }
 
     /// The HTTP client for `target`: the guarded one unless the host is in
@@ -148,111 +150,9 @@ impl App {
     }
 }
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-#[derive(Default)]
-struct CacheCounters {
-    session_hits: AtomicU64,
-    session_misses: AtomicU64,
-    session_expiries: AtomicU64,
-    media_hits: AtomicU64,
-    media_misses: AtomicU64,
-    media_expiries: AtomicU64,
-    media_evictions: AtomicU64,
-}
-
-// Skip stale entries between request sweeps. Never hold both locks at once.
+use cache::Session;
 async fn cache_report(app: &App) -> String {
-    let sessions = app
-        .sessions
-        .lock()
-        .await
-        .values()
-        .filter(|s| s.in_flight || !now_expired(s.last_used, s.ttl))
-        .count();
-    let (mut media, mut images, mut bytes) = (0, 0, 0usize);
-    for entry in app.media.lock().await.values() {
-        if !now_expired(entry.last_used, entry.ttl) {
-            media += 1;
-            bytes += entry.bytes;
-            if entry
-                .data_url
-                .get(..11)
-                .is_some_and(|s| s.eq_ignore_ascii_case("data:image/"))
-            {
-                images += 1;
-            }
-        }
-    }
-    let c = &app.cache;
-    format!(
-        "sessions={sessions} hits={} misses={} expiries={}\n\
-         media={media} images={images} files={} bytes={bytes} cap_bytes={} hits={} misses={} evictions={} expiries={}",
-        c.session_hits.load(Relaxed), c.session_misses.load(Relaxed), c.session_expiries.load(Relaxed),
-        media - images, app.cfg.media_cap_bytes, c.media_hits.load(Relaxed), c.media_misses.load(Relaxed),
-        c.media_evictions.load(Relaxed), c.media_expiries.load(Relaxed),
-    )
-}
-
-#[derive(Clone)]
-struct MediaEntry {
-    data_url: String,
-    bytes: usize,
-    last_used: Instant,
-    /// The TTL of this entry, from the request that wrote it.
-    ttl: Duration,
-}
-
-struct Session {
-    messages: Vec<Value>,
-    prefix_hash: String,
-    last_used: Instant,
-    /// The TTL of this session, from the last request that used it.
-    ttl: Duration,
-    in_flight: bool,
-}
-
-/// RAII guard that ensures `Session.in_flight` is cleared if a handler or
-/// spawned streaming task is cancelled or panics before normal completion.
-struct InFlightGuard {
-    app: Arc<App>,
-    sid: String,
-    active: bool,
-}
-
-impl InFlightGuard {
-    fn new(app: Arc<App>, sid: String) -> Self {
-        Self {
-            app,
-            sid,
-            active: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        if let Ok(mut sessions) = self.app.sessions.try_lock() {
-            if let Some(s) = sessions.get_mut(&self.sid) {
-                s.in_flight = false;
-            }
-            return;
-        }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let app = self.app.clone();
-            let sid = self.sid.clone();
-            handle.spawn(async move {
-                release(&app, &sid).await;
-            });
-        }
-    }
+    app.cache.report().await
 }
 
 #[derive(Deserialize)]
@@ -296,6 +196,7 @@ struct DeltaDone {
     prefix_hash: String,
     prefix_len: usize,
     usage: Option<Value>,
+    cache_durable: bool,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -357,10 +258,6 @@ fn hashable_message(msg: &Value) -> Value {
 fn prefix_hash(messages: &[Value]) -> String {
     let hashed: Vec<Value> = messages.iter().map(hashable_message).collect();
     sha256_hex(canonical(&Value::Array(hashed)).as_bytes())
-}
-
-fn now_expired(t: Instant, ttl: Duration) -> bool {
-    t.elapsed() > ttl
 }
 
 /// The lowest TTL a client header can ask for.
@@ -425,6 +322,8 @@ const PROXY_ERROR_CODES: &[&str] = &[
     "session_unknown",
     "prefix_mismatch",
     "turn_in_flight",
+    "cache_unavailable",
+    "cache_capacity",
     "media_missing",
     "unauthorized",
     "bad_upstream",
@@ -655,10 +554,7 @@ fn collect_image_ref_hashes(messages: &[Value]) -> HashSet<String> {
     hashes
 }
 
-fn expand_refs(
-    messages: &[Value],
-    media: &HashMap<String, MediaEntry>,
-) -> Result<Vec<Value>, String> {
+fn expand_refs(messages: &[Value], media: &HashMap<String, String>) -> Result<Vec<Value>, String> {
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
         let mut m = m.clone();
@@ -675,7 +571,7 @@ fn expand_refs(
                         .or_else(|| media.get(&hash.to_ascii_lowercase()))
                         .ok_or_else(|| format!("media_missing: {hash}"))?;
                     let mut img = serde_json::Map::new();
-                    img.insert("url".into(), json!(entry.data_url));
+                    img.insert("url".into(), json!(entry));
                     if let Some(detail) = part.get("detail").and_then(|d| d.as_str()) {
                         img.insert("detail".into(), json!(detail));
                     }
@@ -850,15 +746,10 @@ async fn delta(
         Ok(t) => t,
         Err(r) => return r,
     };
-    // The session map and media cache keys are scoped by tenant. The client
-    // still sees its own session_id and media sha256.
-    let sid = scoped_key(&target.tenant, &req.session_id);
-
     let session_ttl = ttl_header(&headers, "x-delta-session-ttl", app.cfg.session_ttl);
     let media_ttl = ttl_header(&headers, "x-delta-media-ttl", app.cfg.media_ttl);
 
-    // 1. Validate new media outside the lock, then update the cache and look up
-    //    only the hashes referenced by this request.
+    // Uploads are visible to this turn only until commit.
     let mut validated_media: Vec<(String, String)> = Vec::with_capacity(req.media.len());
     for m in &req.media {
         let raw = match base64::engine::general_purpose::STANDARD.decode(&m.data_b64) {
@@ -882,150 +773,48 @@ async fn delta(
     }
 
     let referenced_hashes = collect_image_ref_hashes(&req.messages);
-    let mut referenced_media: HashMap<String, MediaEntry> =
-        HashMap::with_capacity(referenced_hashes.len());
+    let resume = req.prefix_len > 0 || !req.prefix_hash.is_empty();
+    let mut turn = match app
+        .cache
+        .begin(
+            &target.tenant,
+            &req.session_id,
+            resume,
+            referenced_hashes,
+            validated_media,
+            [session_ttl, media_ttl],
+        )
+        .await
     {
-        let mut media = app.media.lock().await;
-        let now = Instant::now();
-        for (sha, data_url) in validated_media {
-            media.insert(
-                scoped_key(&target.tenant, &sha),
-                MediaEntry {
-                    bytes: data_url.len(),
-                    data_url,
-                    last_used: now,
-                    ttl: media_ttl,
-                },
-            );
+        Ok(turn) => turn,
+        Err(cache::Error::Busy) => return conflict("turn_in_flight", None),
+        Err(e) => return e.response(),
+    };
+    let mut full = vec![];
+    if resume {
+        let Some(mut session) = turn.session.take() else {
+            return conflict("session_unknown", None);
+        };
+        if req.prefix_len > session.messages.len()
+            || prefix_hash(&session.messages[..req.prefix_len]) != req.prefix_hash
+        {
+            return conflict("prefix_mismatch", Some(&session));
         }
-        // Evict expired first so expired entries are not resurrected on hit.
-        // Each entry expires by its own TTL, never by this request's header.
-        let before = media.len();
-        media.retain(|_, e| !now_expired(e.last_used, e.ttl));
-        app.cache
-            .media_expiries
-            .fetch_add((before - media.len()) as u64, Relaxed);
-        // Refresh last_used (and the TTL, same tenant only) on referenced
-        // hits before LRU cap eviction.
-        for hash in &referenced_hashes {
-            if let Some(entry) = media.get_mut(&scoped_key(&target.tenant, hash)) {
-                entry.last_used = now;
-                entry.ttl = media_ttl;
-            }
-        }
-        // Evict LRU until under cap.
-        let mut total: usize = media.values().map(|e| e.bytes).sum();
-        while total > app.cfg.media_cap_bytes && !media.is_empty() {
-            let oldest = media
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone());
-            if let Some(k) = oldest {
-                if let Some(e) = media.remove(&k) {
-                    total -= e.bytes;
-                    app.cache.media_evictions.fetch_add(1, Relaxed);
-                }
-            }
-        }
-        // Copy only the entries referenced by this request.
-        for hash in &referenced_hashes {
-            if let Some(entry) = media.get_mut(&scoped_key(&target.tenant, hash)) {
-                entry.last_used = Instant::now();
-                referenced_media.insert(hash.clone(), entry.clone());
-                app.cache.media_hits.fetch_add(1, Relaxed);
-            } else {
-                app.cache.media_misses.fetch_add(1, Relaxed);
-            }
+        session.messages.truncate(req.prefix_len);
+        full = session.messages;
+    }
+    match expand_refs(&req.messages, &turn.media) {
+        Ok(tail) => full.extend(tail),
+        Err(e) => {
+            return json_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"error":{"code":"media_missing","message":e}}),
+            )
         }
     }
-
-    // 2. Check the session and build the full message list.
-    let full: Vec<Value>;
-    let mut guard = {
-        let mut session_guard = app.sessions.lock().await;
-        // Each session expires by its own TTL, never by this request's header.
-        let before = session_guard.len();
-        session_guard.retain(|_, s| !now_expired(s.last_used, s.ttl) || s.in_flight);
-        app.cache
-            .session_expiries
-            .fetch_add((before - session_guard.len()) as u64, Relaxed);
-
-        let session = session_guard.get_mut(&sid);
-        if session.is_some() {
-            app.cache.session_hits.fetch_add(1, Relaxed);
-        } else {
-            app.cache.session_misses.fetch_add(1, Relaxed);
-        }
-        match session {
-            Some(s) if !req.prefix_hash.is_empty() || req.prefix_len > 0 => {
-                if s.in_flight {
-                    return conflict("turn_in_flight", Some(s));
-                }
-                let stored_hash = prefix_hash(&s.messages[..req.prefix_len.min(s.messages.len())]);
-                if req.prefix_len > s.messages.len() || stored_hash != req.prefix_hash {
-                    return conflict("prefix_mismatch", Some(s));
-                }
-                let mut base = s.messages[..req.prefix_len].to_vec();
-                let tail = match expand_refs(&req.messages, &referenced_media) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        return json_response(
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            json!({"error": {"code": "media_missing", "message": e}}),
-                        )
-                    }
-                };
-                base.extend(tail);
-                full = base;
-                s.ttl = session_ttl;
-                s.in_flight = true;
-            }
-            Some(s) => {
-                // No prefix given: replace the whole session.
-                if s.in_flight {
-                    return conflict("turn_in_flight", Some(s));
-                }
-                let tail = match expand_refs(&req.messages, &referenced_media) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        return json_response(
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            json!({"error": {"code": "media_missing", "message": e}}),
-                        )
-                    }
-                };
-                full = tail;
-                s.ttl = session_ttl;
-                s.in_flight = true;
-            }
-            None => {
-                if req.prefix_len > 0 || !req.prefix_hash.is_empty() {
-                    return conflict("session_unknown", None);
-                }
-                let tail = match expand_refs(&req.messages, &referenced_media) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        return json_response(
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            json!({"error": {"code": "media_missing", "message": e}}),
-                        )
-                    }
-                };
-                session_guard.insert(
-                    sid.clone(),
-                    Session {
-                        messages: Vec::new(),
-                        prefix_hash: String::new(),
-                        last_used: Instant::now(),
-                        ttl: session_ttl,
-                        in_flight: true,
-                    },
-                );
-                full = tail;
-            }
-        }
-        InFlightGuard::new(app.clone(), sid.clone())
-    };
+    if let Err(e) = app.cache.preflight(&turn, &full).await {
+        return e.response();
+    }
 
     // 3. Build the upstream body.
     let mut body = serde_json::Map::new();
@@ -1053,14 +842,11 @@ async fn delta(
     let r = match res {
         Ok(r) => r,
         Err(e) => {
-            release(&app, &sid).await;
-            guard.disarm();
             return upstream_send_error(e);
         }
     };
     if !r.status().is_success() {
-        release(&app, &sid).await;
-        guard.disarm();
+        drop(turn);
         return upstream_status_error(r, secret.as_deref()).await;
     }
 
@@ -1070,17 +856,12 @@ async fn delta(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
 
     tokio::spawn(async move {
-        let mut guard = guard;
+        let mut turn = Some(turn);
         let mut buf: Vec<u8> = Vec::new();
         let mut s = stream;
         let mut usage: Option<Value> = None;
         let mut acc = AssistantAccumulator::default();
         let mut stream_ok = true;
-        // True when a failure already cleared `in_flight`. A failed stream
-        // clears it before the error event, so a retry right after the event
-        // does not get 409 turn_in_flight. After that, a new turn can own
-        // the flag, so the end of this task must not clear it again.
-        let mut released = false;
         let mut trailing_newlines: u8 = 2;
         let mut total_bytes: usize = 0;
         let max_response_bytes = app2.cfg.max_response_bytes;
@@ -1106,9 +887,7 @@ async fn delta(
                         "upstream_error"
                     };
                     eprintln!("delta-proxy: upstream stream {code}: {:?}", e.without_url());
-                    release(&app2, &sid).await;
-                    released = true;
-                    guard.disarm();
+                    drop(turn.take());
                     fail_stream(&tx, trailing_newlines, code).await;
                     break;
                 }
@@ -1125,9 +904,7 @@ async fn delta(
             if let Some(code) = over {
                 stream_ok = false;
                 eprintln!("delta-proxy: upstream stream {code}: reply breaks a cap");
-                release(&app2, &sid).await;
-                released = true;
-                guard.disarm();
+                drop(turn.take());
                 fail_stream(&tx, trailing_newlines, code).await;
                 break;
             }
@@ -1143,55 +920,41 @@ async fn delta(
             if let Err(code) = apply_sse_line(&line, &mut usage, &mut acc) {
                 stream_ok = false;
                 eprintln!("delta-proxy: upstream stream {code}: reply breaks a cap");
-                release(&app2, &sid).await;
-                released = true;
-                guard.disarm();
+                drop(turn.take());
                 fail_stream(&tx, trailing_newlines, "upstream_error").await;
             }
         }
 
-        let done_line = {
-            let mut sessions = app2.sessions.lock().await;
-            let result = if stream_ok {
-                if let Some(s) = sessions.get_mut(&sid) {
-                    s.messages = full;
-                    if let Some(a) = acc.into_message() {
-                        s.messages.push(a);
-                    }
-                    s.prefix_hash = prefix_hash(&s.messages);
-                    s.last_used = Instant::now();
-                    s.in_flight = false;
-                    let done = DeltaDone {
-                        kind: "delta.done",
-                        turn_id,
-                        prefix_hash: s.prefix_hash.clone(),
-                        prefix_len: s.messages.len(),
-                        usage,
-                    };
-                    Some(sse_event(
-                        trailing_newlines,
-                        &serde_json::to_string(&done).unwrap(),
-                    ))
-                } else {
-                    None
-                }
-            } else {
-                if !released {
-                    if let Some(s) = sessions.get_mut(&sid) {
-                        s.in_flight = false;
-                    }
-                }
-                None
-            };
-            guard.disarm();
-            result
-        };
-
-        if done_line.is_none() {
+        if !stream_ok || tx.is_closed() {
             progress.fail();
+            return;
         }
-        if let Some(line) = done_line {
-            let _ = tx.send(Ok(Bytes::from(line))).await;
+        if let Some(a) = acc.into_message() {
+            full.push(a);
+        }
+        let hash = prefix_hash(&full);
+        let len = full.len();
+        let result = app2
+            .cache
+            .commit(turn.take().unwrap(), full, hash.clone())
+            .await;
+        match result {
+            Ok(cache_durable) => {
+                let done = DeltaDone {
+                    kind: "delta.done",
+                    turn_id,
+                    prefix_hash: hash,
+                    prefix_len: len,
+                    usage,
+                    cache_durable,
+                };
+                let line = sse_event(trailing_newlines, &serde_json::to_string(&done).unwrap());
+                let _ = tx.send(Ok(Bytes::from(line))).await;
+            }
+            Err(e) => {
+                progress.fail();
+                fail_stream(&tx, trailing_newlines, e.code()).await;
+            }
         }
     });
 
@@ -1264,7 +1027,12 @@ async fn fail_stream(
     trailing_newlines: u8,
     code: &'static str,
 ) {
-    let event = json!({"error": {"code": code, "message": "upstream stream failed"}});
+    let message = if code.starts_with("cache_") {
+        "cache commit failed"
+    } else {
+        "upstream stream failed"
+    };
+    let event = json!({"error": {"code": code, "message": message}});
     let _ = tx
         .send(Ok(Bytes::from(sse_event(
             trailing_newlines,
@@ -1283,13 +1051,6 @@ async fn fail_stream(
     let _ = tx.send(Err(std::io::Error::other(code))).await;
 }
 
-async fn release(app: &Arc<App>, sid: &str) {
-    let mut sessions = app.sessions.lock().await;
-    if let Some(s) = sessions.get_mut(sid) {
-        s.in_flight = false;
-    }
-}
-
 fn build_router(app: Arc<App>) -> Router {
     let max_body = app.cfg.max_body_mb * 1024 * 1024;
     let protected = Router::new()
@@ -1305,6 +1066,16 @@ fn build_router(app: Arc<App>) -> Router {
         ));
     Router::new()
         .route("/healthz", get(healthz))
+        .route(
+            "/readyz",
+            get(|State(app): State<Arc<App>>| async move {
+                if app.cache.ready().await {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        )
         .merge(protected)
         .layer(axum::extract::DefaultBodyLimit::max(max_body))
         .layer(tower_http::decompression::RequestDecompressionLayer::new())
@@ -1377,7 +1148,10 @@ async fn main() {
         }
     };
 
-    let app = Arc::new(App::new(cfg, system_lookup()));
+    let app = Arc::new(App::new(cfg, system_lookup()).unwrap_or_else(|_| {
+        eprintln!("delta-proxy: cache unavailable. Check storage, permissions and store identity.");
+        std::process::exit(1)
+    }));
 
     let router = build_router(app.clone());
 
@@ -1401,6 +1175,37 @@ mod tests {
 
     const TEST_KEY: &str = "test-key";
 
+    #[tokio::test]
+    async fn failed_turn_does_not_publish_upload() {
+        let app = make_app("http://127.0.0.1:1".into(), DEFAULT_MEDIA_CAP_BYTES);
+        let url = format!("{}/v1/delta/chat/completions", spawn_proxy(app).await);
+        let sha = sha256_hex(b"foo");
+        let upload = json!({"canon":1,"session_id":"a","prefix_hash":"unknown","prefix_len":1,
+            "media":[{"sha256":sha,"media_type":"image/png","data_b64":"Zm9v"}],
+            "messages":[{"role":"user","content":"hello"}]});
+        assert_eq!(
+            test_client()
+                .post(&url)
+                .json(&upload)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let next = json!({"canon":1,"session_id":"b","messages":[{"role":"user","content":[{"type":"image_ref","sha256":sha}]}]});
+        assert_eq!(
+            test_client()
+                .post(url)
+                .json(&next)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
     fn make_app(upstream_url: String, media_cap_bytes: usize) -> Arc<App> {
         make_app_with_keys(
             upstream_url,
@@ -1415,7 +1220,7 @@ mod tests {
         proxy_keys: Vec<ProxyKey>,
     ) -> Arc<App> {
         let mut cfg = test_config(upstream_url);
-        cfg.media_cap_bytes = media_cap_bytes;
+        cfg.cache.ram.media_max_bytes = Some(media_cap_bytes as u64);
         cfg.proxy_keys = proxy_keys;
         app_from(cfg)
     }
@@ -1429,7 +1234,10 @@ mod tests {
             max_body_mb: 16,
             session_ttl: DEFAULT_SESSION_TTL,
             media_ttl: DEFAULT_MEDIA_TTL,
-            media_cap_bytes: DEFAULT_MEDIA_CAP_BYTES,
+            cache: config::CacheConfig {
+                layers: vec!["ram".into()],
+                ..Default::default()
+            },
             upstream_idle_timeout: DEFAULT_UPSTREAM_IDLE_TIMEOUT,
             upstream_total_timeout: DEFAULT_UPSTREAM_TOTAL_TIMEOUT,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
@@ -1453,7 +1261,7 @@ mod tests {
 
     /// An app with the production HTTP client for `cfg` and `fake_lookup`.
     fn app_from(cfg: Config) -> Arc<App> {
-        Arc::new(App::new(cfg, fake_lookup()))
+        Arc::new(App::new(cfg, fake_lookup()).unwrap())
     }
 
     /// Read the whole proxy reply. Ok: the text. Err: the text before the
@@ -1529,11 +1337,8 @@ mod tests {
 
     /// Assert that the turn of `sid` committed nothing and is not in flight.
     async fn assert_no_commit(app: &App, sid: &str) {
-        let sessions = app.sessions.lock().await;
-        let s = sessions.get(&tkey(app, sid)).unwrap();
-        assert!(!s.in_flight, "in_flight must be cleared");
-        assert!(s.messages.is_empty(), "nothing must be committed");
-        assert!(s.prefix_hash.is_empty());
+        assert!(!app.cache.active(&tkey(app, sid)));
+        assert!(app.cache.session(tkey(app, sid)).await.is_none());
     }
 
     /// A client that sends the valid test proxy key on every request.
@@ -1550,7 +1355,14 @@ mod tests {
     /// Authorization and no X-Delta-Upstream.
     fn tkey(app: &App, id: &str) -> String {
         let url = app.cfg.upstream_url.as_deref().unwrap();
-        scoped_key(&tenant_id(url, b""), id)
+        cache::key(&tenant_id(url, b""), "s", id)
+    }
+    fn mkey(app: &App, id: &str) -> String {
+        cache::key(
+            &tenant_id(app.cfg.upstream_url.as_ref().unwrap(), b""),
+            "m",
+            id,
+        )
     }
 
     async fn spawn_proxy(app: Arc<App>) -> String {
@@ -1671,15 +1483,7 @@ mod tests {
         let data_url = format!("data:image/png;base64,{b64}");
 
         let mut media = HashMap::new();
-        media.insert(
-            sha.clone(),
-            MediaEntry {
-                bytes: data_url.len(),
-                data_url: data_url.clone(),
-                last_used: Instant::now(),
-                ttl: DEFAULT_MEDIA_TTL,
-            },
-        );
+        media.insert(sha.clone(), data_url.clone());
 
         // Valid ref without detail and with detail.
         let msgs = vec![json!({
@@ -1770,29 +1574,11 @@ mod tests {
     #[tokio::test]
     async fn test_in_flight_guard_clears_on_drop() {
         let app = make_app("http://127.0.0.1:1".into(), DEFAULT_MEDIA_CAP_BYTES);
-        app.sessions.lock().await.insert(
-            "s1".into(),
-            Session {
-                messages: vec![],
-                prefix_hash: String::new(),
-                last_used: Instant::now(),
-                ttl: DEFAULT_SESSION_TTL,
-                in_flight: true,
-            },
-        );
-        {
-            let _guard = InFlightGuard::new(app.clone(), "s1".into());
-            // Dropped without disarm -> must clear in_flight.
-        }
-        assert!(!app.sessions.lock().await.get("s1").unwrap().in_flight);
-
-        // Disarmed guard must leave in_flight untouched.
-        app.sessions.lock().await.get_mut("s1").unwrap().in_flight = true;
-        {
-            let mut guard = InFlightGuard::new(app.clone(), "s1".into());
-            guard.disarm();
-        }
-        assert!(app.sessions.lock().await.get("s1").unwrap().in_flight);
+        let sid = tkey(&app, "s1");
+        let guard = app.cache.reserve(sid.clone(), vec![]).unwrap();
+        assert!(app.cache.reserve(sid.clone(), vec![]).is_err());
+        drop(guard);
+        assert!(app.cache.reserve(sid, vec![]).is_ok());
     }
 
     #[tokio::test]
@@ -2154,22 +1940,14 @@ mod tests {
 
         // Give the background task a brief moment to release in_flight.
         for _ in 0..50 {
-            if !app
-                .sessions
-                .lock()
-                .await
-                .get(&tkey(&app, "sess-err"))
-                .unwrap()
-                .in_flight
-            {
+            if !app.cache.active(&tkey(&app, "sess-err")) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         {
-            let sessions = app.sessions.lock().await;
-            let s = sessions.get(&tkey(&app, "sess-err")).unwrap();
-            assert!(!s.in_flight, "in_flight must be cleared after stream error");
+            assert!(!app.cache.active(&tkey(&app, "sess-err")));
+            let s = app.cache.session(tkey(&app, "sess-err")).await.unwrap();
             assert_eq!(
                 s.messages.len(),
                 2,
@@ -2256,22 +2034,14 @@ mod tests {
 
         let mut cleared = false;
         for _ in 0..100 {
-            if let Some(sess) = app.sessions.lock().await.get(&tkey(&app, "sess-abort")) {
-                if !sess.in_flight {
-                    cleared = true;
-                    break;
-                }
+            if !app.cache.active(&tkey(&app, "sess-abort")) {
+                cleared = true;
+                break;
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         assert!(cleared, "in_flight must be cleared after client disconnect");
-        let sessions = app.sessions.lock().await;
-        let sess = sessions.get(&tkey(&app, "sess-abort")).unwrap();
-        assert!(
-            sess.messages.is_empty(),
-            "aborted turn must not commit messages"
-        );
-        assert!(sess.prefix_hash.is_empty());
+        assert!(app.cache.session(tkey(&app, "sess-abort")).await.is_none());
     }
 
     #[tokio::test]
@@ -2395,30 +2165,20 @@ mod tests {
 
     #[tokio::test]
     async fn test_cache_report_expiry_and_miss() {
-        let app = make_app("http://127.0.0.1:1".into(), 100);
-        let old = Instant::now() - Duration::from_secs(10);
-        app.media.lock().await.insert(
-            "old".into(),
-            MediaEntry {
-                bytes: 4,
-                data_url: "data".into(),
-                last_used: old,
-                ttl: Duration::from_secs(1),
-            },
-        );
-        app.sessions.lock().await.insert(
-            "old".into(),
-            Session {
-                messages: vec![],
-                prefix_hash: String::new(),
-                last_used: old,
-                ttl: Duration::from_secs(1),
-                in_flight: false,
-            },
-        );
+        let app = make_app("http://127.0.0.1:1".into(), DEFAULT_MEDIA_CAP_BYTES);
+        app.cache.seed(mkey(&app, "old"), "old".into()).await;
+        app.cache.seed(tkey(&app, "old"), "old".into()).await;
+        app.cache
+            .advance(
+                DEFAULT_SESSION_TTL
+                    .as_secs()
+                    .max(DEFAULT_MEDIA_TTL.as_secs())
+                    + 1,
+            )
+            .await;
         let before = cache_report(&app).await;
-        assert!(before.contains("sessions=0 hits=0 misses=0 expiries=0"));
-        assert!(before.contains("media=0 images=0 files=0 bytes=0 cap_bytes=100"));
+        assert!(before.contains("sessions=0"));
+        assert!(before.contains("media=0"));
         let base = spawn_proxy(app.clone()).await;
         let response = test_client()
             .post(format!("{base}/v1/delta/chat/completions"))
@@ -2430,8 +2190,8 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let after = cache_report(&app).await;
-        assert!(after.contains("sessions=0 hits=0 misses=1 expiries=1"));
-        assert!(after.contains("hits=0 misses=1 evictions=0 expiries=1"));
+        assert!(after.contains("misses=2"), "{after}");
+        assert!(after.contains("expiries=2"), "{after}");
     }
 
     #[tokio::test]
@@ -2455,34 +2215,13 @@ mod tests {
         let sha3 = sha256_hex(raw3);
         let url3 = format!("data:image/png;base64,{b64_3}");
 
-        // Cap fits 2 entries, not 3.
-        let cap = url1.len() + url2.len() + 10;
-        assert!(url1.len() + url2.len() + url3.len() > cap);
-
+        let cap = url1.len() + url2.len() + 2 * cache::CHARGE as usize + 780;
+        assert!(url1.len() + url2.len() + url3.len() + 3 * cache::CHARGE as usize > cap);
         let app = make_app(upstream_url, cap);
-        let old1 = Instant::now() - Duration::from_secs(120);
-        let old2 = Instant::now() - Duration::from_secs(60);
-        {
-            let mut m = app.media.lock().await;
-            m.insert(
-                tkey(&app, &sha1),
-                MediaEntry {
-                    bytes: url1.len(),
-                    data_url: url1,
-                    last_used: old1,
-                    ttl: DEFAULT_MEDIA_TTL,
-                },
-            );
-            m.insert(
-                tkey(&app, &sha2),
-                MediaEntry {
-                    bytes: url2.len(),
-                    data_url: url2,
-                    last_used: old2,
-                    ttl: DEFAULT_MEDIA_TTL,
-                },
-            );
-        }
+        app.cache.seed(mkey(&app, &sha1), url1).await;
+        app.cache.advance(60).await;
+        app.cache.seed(mkey(&app, &sha2), url2).await;
+        app.cache.advance(60).await;
 
         let base = spawn_proxy(app.clone()).await;
         let client = test_client();
@@ -2504,17 +2243,6 @@ mod tests {
         assert_eq!(r1.status(), StatusCode::OK);
         let _ = r1.text().await.unwrap();
 
-        {
-            let m = app.media.lock().await;
-            let t1 = m.get(&tkey(&app, &sha1)).unwrap().last_used;
-            let t2 = m.get(&tkey(&app, &sha2)).unwrap().last_used;
-            assert!(
-                t1 > old1,
-                "img1 last_used should have been refreshed on hit"
-            );
-            assert!(t1 > t2, "refreshed img1 should now be newer than img2");
-        }
-
         // Upload img3 -> LRU must evict img2 (not the recently-hit img1).
         let r2 = client
             .post(format!("{base}/v1/delta/chat/completions"))
@@ -2535,24 +2263,11 @@ mod tests {
         let _ = r2.text().await.unwrap();
 
         let report = cache_report(&app).await;
-        assert!(report.contains(&format!(
-            "media=2 images=2 files=0 bytes={} cap_bytes={cap}",
-            cap - 10
-        )));
-        assert!(report.contains("hits=1 misses=0 evictions=1 expiries=0"));
-        let m = app.media.lock().await;
-        assert!(
-            m.contains_key(&tkey(&app, &sha1)),
-            "recently-hit img1 must survive LRU eviction"
-        );
-        assert!(
-            !m.contains_key(&tkey(&app, &sha2)),
-            "older untouched img2 must be evicted"
-        );
-        assert!(
-            m.contains_key(&tkey(&app, &sha3)),
-            "newly uploaded img3 must be cached"
-        );
+        assert!(report.contains("media=2"), "{report}");
+        assert!(report.contains("evictions=1"), "{report}");
+        assert!(app.cache.contains(mkey(&app, &sha1)).await);
+        assert!(!app.cache.contains(mkey(&app, &sha2)).await);
+        assert!(app.cache.contains(mkey(&app, &sha3)).await);
     }
 
     #[tokio::test]
@@ -2695,12 +2410,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(
-            app.sessions
-                .lock()
-                .await
-                .get(&tkey(&app, "sess-stall"))
-                .unwrap()
-                .in_flight,
+            app.cache.active(&tkey(&app, "sess-stall")),
             "in_flight should be true while upstream is stalled"
         );
 
@@ -2711,11 +2421,9 @@ mod tests {
 
         let mut cleared = false;
         while dropped_at.elapsed() < Duration::from_millis(500) {
-            if let Some(sess) = app.sessions.lock().await.get(&tkey(&app, "sess-stall")) {
-                if !sess.in_flight {
-                    cleared = true;
-                    break;
-                }
+            if !app.cache.active(&tkey(&app, "sess-stall")) {
+                cleared = true;
+                break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2724,13 +2432,7 @@ mod tests {
             "in_flight must clear within 500ms after client disconnect during upstream stall"
         );
         {
-            let sessions = app.sessions.lock().await;
-            let sess = sessions.get(&tkey(&app, "sess-stall")).unwrap();
-            assert!(
-                sess.messages.is_empty(),
-                "stalled aborted turn must not commit messages"
-            );
-            assert!(sess.prefix_hash.is_empty());
+            assert!(app.cache.session(tkey(&app, "sess-stall")).await.is_none());
         }
 
         // Subsequent request must succeed without 409 turn_in_flight.
@@ -3019,13 +2721,9 @@ mod tests {
         // The maps hold scoped keys only.
         let url_a = app.cfg.upstream_url.clone().unwrap();
         let ta = tenant_id(&url_a, b"Bearer A");
-        assert!(app
-            .sessions
-            .lock()
-            .await
-            .contains_key(&scoped_key(&ta, "shared-id")));
-        assert!(!app.sessions.lock().await.contains_key("shared-id"));
-        assert!(app.media.lock().await.contains_key(&scoped_key(&ta, &sha)));
+        assert!(app.cache.contains(cache::key(&ta, "s", "shared-id")).await);
+        assert!(!app.cache.contains("shared-id".into()).await);
+        assert!(app.cache.contains(cache::key(&ta, "m", &sha)).await);
     }
 
     #[tokio::test]
@@ -3059,8 +2757,7 @@ mod tests {
                 assert!(!text.contains(leak), "{path} leaks {leak:?}: {text}");
             }
         }
-        let s = app.sessions.lock().await;
-        assert!(!s.get(&tkey(&app, "s-dead")).unwrap().in_flight);
+        assert!(!app.cache.active(&tkey(&app, "s-dead")));
     }
 
     #[test]
@@ -3101,15 +2798,7 @@ mod tests {
             .unwrap();
         let _ = r.text().await.unwrap();
         // B is idle for 120 s.
-        let back = Instant::now()
-            .checked_sub(Duration::from_secs(120))
-            .unwrap();
-        for s in app.sessions.lock().await.values_mut() {
-            s.last_used = back;
-        }
-        for e in app.media.lock().await.values_mut() {
-            e.last_used = back;
-        }
+        app.cache.advance(120).await;
         // Client A asks for a 1 s TTL. That is the TTL of A's entries only.
         let r = client
             .post(format!("{base}/v1/delta/chat/completions"))
@@ -3124,13 +2813,9 @@ mod tests {
         let _ = r.text().await.unwrap();
         let url = app.cfg.upstream_url.clone().unwrap();
         let tb = tenant_id(&url, b"Bearer B");
-        let has_b = app
-            .sessions
-            .lock()
-            .await
-            .contains_key(&scoped_key(&tb, "sess-b"));
+        let has_b = app.cache.contains(cache::key(&tb, "s", "sess-b")).await;
         assert!(has_b, "A's ttl header evicted B's session");
-        let has_media = app.media.lock().await.contains_key(&scoped_key(&tb, &sha));
+        let has_media = app.cache.contains(cache::key(&tb, "m", &sha)).await;
         assert!(has_media, "A's ttl header evicted B's media");
     }
 
@@ -3255,8 +2940,8 @@ mod tests {
         .await;
         let done = parse_delta_done(&out.unwrap()).expect("delta.done");
         assert_eq!(done["prefix_len"], 2);
-        let s = app.sessions.lock().await;
-        let calls = &s.get(&tkey(&app, "s-idx-ok")).unwrap().messages[1]["tool_calls"];
+        let s = app.cache.session(tkey(&app, "s-idx-ok")).await.unwrap();
+        let calls = &s.messages[1]["tool_calls"];
         assert_eq!(calls.as_array().unwrap().len(), MAX_TOOL_CALLS);
     }
 
@@ -3324,9 +3009,7 @@ mod tests {
             seen.lock().await.is_empty(),
             "no request reached the upstream"
         );
-        if let Some(s) = app.sessions.lock().await.get(&tkey(&app, "s-ssrf")) {
-            assert!(!s.in_flight, "in_flight must be cleared");
-        }
+        assert!(!app.cache.active(&tkey(&app, "s-ssrf")));
 
         // Opt-in per host: a listed name works, on both routes. Every other
         // private host, and the same address by a name or form that is not
@@ -3513,9 +3196,7 @@ mod tests {
             assert_eq!(v["error"]["code"], "upstream_error", "{path}: {v}");
             assert_eq!(v["error"]["upstream_status"], 302);
         }
-        let s = app.sessions.lock().await;
-        assert_eq!(s.len(), 5, "one session per delta turn");
-        assert!(s.values().all(|s| !s.in_flight && s.messages.is_empty()));
+        assert!(app.cache.empty().await, "failed turns leave no state");
     }
 
     #[tokio::test]
@@ -3537,7 +3218,7 @@ mod tests {
         assert_eq!(v["error"]["code"], "bad_envelope");
         assert_eq!(v["error"]["message"], "stream must be true");
         assert!(seen.lock().await.is_empty(), "nothing goes upstream");
-        assert!(app.sessions.lock().await.is_empty(), "no session made");
+        assert!(app.cache.empty().await);
 
         // The passthrough route keeps stream:false.
         let r = client

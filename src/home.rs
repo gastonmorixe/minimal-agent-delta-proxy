@@ -18,7 +18,13 @@ pub const CONFIG_TEMPLATE: &str = r#"// delta-proxy config (JSONC: comments and 
   // "max_body_mb": 16,                                    // env MAX_BODY_MB
   // "session_ttl_secs": 86400,                            // env SESSION_TTL_SECS
   // "media_ttl_secs": 86400,                              // env MEDIA_TTL_SECS
-  // "media_cap_mb": 256,                                  // env MEDIA_CAP_MB
+  // Disk stores plaintext prompts and media. Use ["ram"] to disable persistence.
+  "cache": {
+    "layers": ["ram", "disk"], // env CACHE_LAYERS=ram,disk
+    // "on_disk_error": "require_disk", "promote": true, "sweep_secs": 60,
+    // "ram": {"max_mib":2048,"idle_secs":1800,"max_sessions":10000,"max_media":50000,"high_pct":90,"low_pct":75},
+    // "disk": {"path":"cache","max_mib":5120,"idle_secs":86400,"max_sessions":50000,"max_media":200000,"high_pct":90,"low_pct":80,"min_free_mib":1024,"checkpoint_mib":64}
+  },
   // "upstream_idle_timeout_secs": 300,                    // env UPSTREAM_IDLE_TIMEOUT_SECS (wait for the next upstream bytes)
   // "upstream_total_timeout_secs": 900,                   // env UPSTREAM_TOTAL_TIMEOUT_SECS (one upstream request, end to end)
   // "max_response_mb": 64,                                // env MAX_RESPONSE_MB (one upstream reply on the delta route)
@@ -56,6 +62,25 @@ pub fn resolve_home(env: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf, Str
             Ok(PathBuf::from(h).join(".minimal-agent").join("delta-proxy"))
         }
     }
+}
+
+/// Resolve without opening the store. Disk startup must check filesystem safety.
+pub fn cache_path(home: &Path, raw: &str) -> Result<PathBuf, String> {
+    let path = home.join(raw);
+    if raw.trim().is_empty()
+        || raw.contains('\0')
+        || Path::new(raw)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || path.file_name().is_none()
+        || home.starts_with(&path)
+        || [KEYS_DIR, LOGS_DIR, CONFIG_FILE]
+            .iter()
+            .any(|name| path.starts_with(home.join(name)))
+    {
+        return Err("cache.disk.path must name a dedicated directory".into());
+    }
+    Ok(path)
 }
 
 pub fn config_path(home: &Path) -> PathBuf {
@@ -117,12 +142,26 @@ fn fix_file_mode(path: &Path, notes: &mut Vec<String>) -> Result<(), String> {
 /// Returns notes for the startup log.
 pub fn init_home(home: &Path) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
+    let fresh = match std::fs::symlink_metadata(home) {
+        Ok(meta) if meta.is_dir() => std::fs::read_dir(home)
+            .map_err(|e| e.to_string())?
+            .next()
+            .is_none(),
+        Ok(_) => return Err("proxy home must be a directory, not a symlink".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e.to_string()),
+    };
     ensure_dir_0700(home)?;
     ensure_dir_0700(&home.join(KEYS_DIR))?;
     ensure_dir_0700(&home.join(LOGS_DIR))?;
     let cfg = config_path(home);
     let keys = keys_path(home);
-    write_template_if_missing(&cfg, CONFIG_TEMPLATE, &mut notes)?;
+    let template = if fresh {
+        CONFIG_TEMPLATE
+    } else {
+        r#"{"cache":{"layers":["ram"]}}"#
+    };
+    write_template_if_missing(&cfg, template, &mut notes)?;
     write_template_if_missing(&keys, KEYS_TEMPLATE, &mut notes)?;
     fix_file_mode(&cfg, &mut notes)?;
     fix_file_mode(&keys, &mut notes)?;
@@ -182,7 +221,7 @@ mod tests {
         assert_eq!(mode(&keys_path(&home)), 0o600);
         // Templates parse as JSONC.
         let c = crate::jsonc::read_jsonc(&config_path(&home)).unwrap();
-        assert!(c.as_object().unwrap().is_empty());
+        assert_eq!(c["cache"]["layers"], serde_json::json!(["ram", "disk"]));
         let k = crate::jsonc::read_jsonc(&keys_path(&home)).unwrap();
         assert_eq!(k["keys"], serde_json::json!([]));
         let _ = std::fs::remove_dir_all(&home);

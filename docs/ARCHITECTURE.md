@@ -1,6 +1,16 @@
 # Delta Proxy Architecture
 
-`minimal-agent-delta-proxy` is a speed-up and cache layer between LLM clients and LLM providers (see the README for the positioning). Today it supports one pair: minimal-agent delta envelope in, OpenAI chat completions out (`src/main.rs`, with `auth.rs`, `config.rs`, `home.rs`, `jsonc.rs`, `upstream.rs`). The client sends only new messages and new media blobs on each turn. The proxy stores the full conversation and decoded media in memory, rebuilds the complete OpenAI request body, and streams the upstream response back. Upstream sees a standard OpenAI request, so prompt prefix caching stays warm.
+## Cache configuration and limits
+
+`home.rs` writes an explicit `ram,disk` list only in a new or empty home. A missing config in a nonempty home gets a RAM-only template. `config.rs` selects RAM alone if neither `CACHE_LAYERS` nor `cache.layers` supplies a list. This prevents an upgrade from silently saving prompts. See [privacy and upgrade instructions](../README.md#cache-privacy-and-upgrades).
+
+Environment values override JSONC fields at startup. Arrays replace the whole list. The loader rejects unknown cache fields, repeated layers, invalid sizes, and thresholds outside `0 < low_pct < high_pct < 100`. It resolves relative disk paths under the home without opening the store. The disk backend must check filesystem safety.
+
+Each layer accepts optional `max_age_secs`, `max_entry_mib`, `tenant_max_mib` and `media_max_mib`. Omission means no extra limit. One MiB is 1,048,576 bytes. `sweep_secs` defaults to 60 and `disk.checkpoint_mib` to 64. These settings pass through configuration validation. That does not establish bounded cleanup, exact quota enforcement or a hard limit on peak space during a commit. Do not depend on automatic recovery, offline purge or reset tools. The [implementation plan](HYBRID-CACHE-PLAN.md) lists the remaining acceptance checks.
+
+Disk is authoritative in either hybrid order. `promote` controls RAM copies on disk reads, not write order. Only `require_disk` is accepted. A successful disk turn must commit before `delta.done`. RAM-only state is lost on restart. The cache does not store provider KV tensors. The lock diagrams and direct map operations below describe the original RAM path, not the disk transaction.
+
+`minimal-agent-delta-proxy` is a speed-up and cache layer between LLM clients and LLM providers (see the README for the positioning). Today it supports one pair: minimal-agent delta envelope in, OpenAI chat completions out (`src/main.rs`, with `auth.rs`, `config.rs`, `home.rs`, `jsonc.rs`, `upstream.rs`). The client sends only new messages and new media blobs on each turn. The proxy uses tenant-scoped session and media state to rebuild the complete OpenAI request body and stream the upstream response back. Upstream sees a standard OpenAI request, so prompt prefix caching stays warm.
 
 ## System Flow
 
@@ -188,15 +198,9 @@ After a clean upstream stream ends, the proxy emits one trailing SSE data event:
 
 ## Media Cache Eviction and Lookup
 
-Each `MediaEntry` stores `{ data_url, bytes: data_url.len(), last_used: Instant }` keyed by lowercase raw-byte SHA-256 hex.
+A new `image_ref` needs a valid upload or a live media entry for the same tenant. An expanded session already contains the data URL. Expiry of the separate media entry does not remove the image from that session. Account for both copies when you plan storage and data removal.
 
-Inside the `App.media` lock on each `delta` request:
-
-1. Ingest all pre-validated items from `req.media` with `last_used = now`.
-2. Evict expired entries (`now_expired(e.last_used, e.ttl)`, each entry with its own TTL) first, so expired items are never resurrected by a cache hit.
-3. Refresh `entry.last_used = now` for every hash in `referenced_hashes` (`collect_image_ref_hashes(&req.messages)`) before LRU eviction, protecting active references from eviction under cap pressure.
-4. Evict the least-recently-used entry (`min_by_key(|(_, e)| e.last_used)`) repeatedly until total `bytes <= media_cap_bytes` (default `256` MiB).
-5. Clone only the entries present in `referenced_hashes` into a local `referenced_media` map (updating `last_used`), avoiding full-cache copies and avoiding holding `App.media` during session expansion.
+The old 256 MiB media default no longer applies. An explicit `media_cap_mb` sets only `cache.ram.media_max_mib`. The loader rejects both spellings at the same level.
 
 ## Streaming, `AssistantAccumulator`, and `delta.done` Framing
 
@@ -253,7 +257,7 @@ Axum also rejects payloads larger than `MAX_BODY_MB` with `413 Payload Too Large
 | `MAX_BODY_MB` | `16` | Maximum decompressed request body size in MiB (`DefaultBodyLimit`). |
 | `SESSION_TTL_SECS` | `86400` | Idle session TTL in seconds (24 hours), and the maximum for `x-delta-session-ttl`. Each session keeps its own TTL. In-flight sessions are never evicted. |
 | `MEDIA_TTL_SECS` | `86400` | Media cache entry TTL in seconds (24 hours), and the maximum for `x-delta-media-ttl`. Each entry keeps its own TTL. |
-| `MEDIA_CAP_MB` | `256` | Maximum total cached media size in MiB before LRU eviction. |
+| `MEDIA_CAP_MB` | unset | Legacy alias for `CACHE_RAM_MEDIA_MAX_MIB`. It does not limit disk storage. |
 | `UPSTREAM_IDLE_TIMEOUT_SECS` | `300` | Longest wait for the next upstream bytes (headers or a body chunk). 300 s leaves room for a reasoning model that sends nothing before its first token. A stall ends the delta stream with an SSE error event `upstream_timeout`, and nothing is committed. |
 | `UPSTREAM_TOTAL_TIMEOUT_SECS` | `900` | Longest time for one upstream request, from connect to the last byte, on the delta and the passthrough route. Same failure as the idle timeout. |
 | `MAX_RESPONSE_MB` | `64` | Cap on the bytes of one upstream reply on the delta route. Over the cap: SSE error event `upstream_too_large`, no commit. |

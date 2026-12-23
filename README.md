@@ -2,7 +2,7 @@
 
 `minimal-agent-delta-proxy` is a speed-up and cache layer between LLM clients and LLM providers. A client sends only what is new in a turn: new messages, and each image or file one time. The proxy keeps the conversation and the media in a tenant-scoped, two-tier cache (RAM, then disk). It rebuilds the full request in the wire format of the selected provider and streams the answer back in the wire format of the client. Input protocols and output protocols are separate adapters around one protocol-neutral conversation model. So a new client protocol (OpenAI Responses, Anthropic Messages, Gemini, plain OpenAI chat with server-side diffing) or a new provider is one adapter, not a new proxy.
 
-Today it supports one pair: minimal-agent delta envelope in, OpenAI chat completions out. The cache is in RAM only for now (the disk tier and the adapter split are planned).
+Today it supports one pair: minimal-agent delta envelope in, OpenAI chat completions out. The adapter split is planned. See [Cache privacy and upgrades](#cache-privacy-and-upgrades) before installation.
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, wire envelope schema, lock ordering, eviction rules, and error codes.
 
@@ -78,11 +78,32 @@ Counters reset on restart. Snapshots exclude keys, prompts and file contents.
 
 | Path | Mode | Content |
 | --- | --- | --- |
-| `config.jsonc` | `0600` | Optional settings: `port`, `default_upstream_url`, `upstream_key`, `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `media_cap_mb`, `upstream_idle_timeout_secs`, `upstream_total_timeout_secs`, `max_response_mb`, `upstream_allow_private_hosts`. |
+| `config.jsonc` | `0600` | Optional settings: `port`, `default_upstream_url`, `upstream_key`, `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `cache`, `media_cap_mb` (legacy), `upstream_idle_timeout_secs`, `upstream_total_timeout_secs`, `max_response_mb`, `upstream_allow_private_hosts`. |
 | `keys/proxy-keys.jsonc` | `0600` | Proxy keys: `{"keys": [{"name": "laptop", "key": "<hex>", "enabled": true}]}`. Make a key with `openssl rand -hex 32`. |
 | `logs/` | `0700` | The service (launchd or systemd) writes stdout and stderr here. |
 
 Files are JSONC (comments and trailing commas are allowed). At startup the proxy makes the missing dirs (`0700`), writes a commented template for each missing file (`0600`), and sets a group or world readable `config.jsonc` or key file to `0600` with a warning. Invalid JSONC stops the startup. Precedence: env var, then `config.jsonc`, then the built-in default.
+
+## Cache privacy and upgrades
+
+**Disk stores plaintext conversations and media.** The template for a new, empty home enables RAM and disk. To prevent persistence, set `CACHE_LAYERS=ram` before first start and save `{"cache":{"layers":["ram"]}}` in `config.jsonc`. Keep this setting when you restart. Check the service environment because it overrides the file.
+
+Before replacing an old binary, add your choice to the existing config. Without an explicit layer list, existing configs stay RAM-only. Old RAM state cannot migrate. Ask clients to resend once. Use the same home and tenant after restart to reuse retained disk state.
+
+```json
+{"cache":{"layers":["ram","disk"],"on_disk_error":"require_disk","promote":true,"disk":{"path":"cache"}}}
+```
+
+`layers` lists read priority. Reverse the list for disk first, or use `["disk"]` for disk alone. When disk is enabled, a successful turn requires a disk commit. `allow_volatile` stops startup. Apply changes at restart. Override fields separately with names such as `CACHE_LAYERS=disk,ram`, `CACHE_PROMOTE=false` or `CACHE_RAM_MAX_MIB=512`.
+
+| Layer | `max_mib` | `max_sessions` | `max_media` | `idle_secs` | `low_pct` / `high_pct` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RAM | 2048 | 10000 | 50000 | 1800 | 75 / 90 |
+| Disk | 5120 | 50000 | 200000 | 86400 | 80 / 90 |
+
+The default directory is `$DELTA_PROXY_HOME/cache`. Relative paths start at the proxy home. For an absolute path, choose a dedicated private local directory. Keep another 1024 MiB free (`min_free_mib`). Use encryption if needed and exclude the directory from backups. Expiry is not secure deletion.
+
+These are configured budgets, not process limits. Do not rely on exact accounting, scheduled cleanup or automatic recovery from disk faults. For a clean start, stop the old process, use a new private home and store, and have clients resend. This does not erase the old data. Do not edit `HEAD` or restore old files over a live cache. See [architecture](docs/ARCHITECTURE.md#cache-configuration-and-limits) for gaps.
 
 ## Environment Variables
 
@@ -96,7 +117,7 @@ Files are JSONC (comments and trailing commas are allowed). At startup the proxy
 | `MAX_BODY_MB` | `16` | Decompressed request body cap in MiB (after gzip decompression). |
 | `SESSION_TTL_SECS` | `86400` | Idle session lifetime in seconds, and the maximum for `x-delta-session-ttl`. Active in-flight sessions are not evicted. |
 | `MEDIA_TTL_SECS` | `86400` | Media cache entry lifetime in seconds, and the maximum for `x-delta-media-ttl`. |
-| `MEDIA_CAP_MB` | `256` | Media cache LRU byte cap in MiB. |
+| `MEDIA_CAP_MB` | unset | Legacy alias for `CACHE_RAM_MEDIA_MAX_MIB`. Do not set both at the same level. Disk-only mode ignores the RAM cap. |
 | `UPSTREAM_IDLE_TIMEOUT_SECS` | `300` | Longest wait for the next upstream bytes (headers or a body chunk). 300 s leaves room for a reasoning model that sends nothing before its first token. A stall ends the delta stream with an SSE error event `upstream_timeout`, and nothing is committed. |
 | `UPSTREAM_TOTAL_TIMEOUT_SECS` | `900` | Longest time for one upstream request, from connect to the last byte, on the delta and the passthrough route. Same failure as the idle timeout. |
 | `MAX_RESPONSE_MB` | `64` | Cap on the bytes of one upstream reply on the delta route. Over the cap: SSE error event `upstream_too_large`, no commit. |
