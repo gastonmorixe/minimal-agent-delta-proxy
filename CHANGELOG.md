@@ -2,6 +2,12 @@
 
 Notable changes to `delta-proxy`. Versions follow semver.
 
+## 0.2.1 - 2026-12-23
+
+### Security
+
+- `ratatui` 0.30 replaces the version that used `lru` 0.12.5 (GHSA-rhfx-m35p-ff5j). Only the monitor view used `lru`, and it did not call the affected function.
+
 ## 0.2.0 - 2026-12-23
 
 ### Added
