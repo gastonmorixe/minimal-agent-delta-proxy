@@ -942,6 +942,19 @@ fn damaged_marker_is_repaired_by_a_reset_that_does_not_claim_success() {
 }
 
 #[test]
+fn second_damaged_marker_does_not_replace_the_first() {
+    let t = Temp::filled();
+    let marker = t.home.join(stores::MARKER);
+    let bad = t.home.join(stores::BAD_MARKER);
+    fs::write(&bad, "{first").unwrap();
+    fs::write(&marker, "{second").unwrap();
+    assert_eq!(stores::reset(&t.home, Some(&t.path)), Err(Fault::Io));
+    // Each one can name other stores, so both must stay.
+    assert_eq!(fs::read_to_string(&bad).unwrap(), "{first");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "{second");
+}
+
+#[test]
 fn wrong_modes_on_our_objects_are_repaired() {
     let t = Temp::filled();
     let (file, marker) = (t.file(&a()), t.home.join(stores::MARKER));
