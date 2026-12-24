@@ -10,9 +10,11 @@
 use crate::store::{Entry, Fault, Key, Kind, Space, Store, Times, Written};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -113,6 +115,50 @@ pub fn ensure(ok: bool, kind: ErrorKind) -> io::Result<()> {
     } else {
         Err(kind.into())
     }
+}
+/// Longest file name: `i` or `s`, 64 hex digits, `.tmp`, and the NUL.
+const FILE_NAME_MAX: usize = 1 + 64 + 4;
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// Write the NUL terminated file name of `key` into `buf` (no allocation).
+/// `buf` must hold `FILE_NAME_MAX + 1` bytes.
+fn file_name_c(key: &Key, tmp: bool, buf: &mut [u8; FILE_NAME_MAX + 1]) {
+    let kind = match key.kind {
+        Kind::Session => b's',
+        Kind::Image => b'i',
+    };
+    buf[0] = kind;
+    for (i, b) in key.id.iter().enumerate() {
+        buf[1 + 2 * i] = HEX[(b >> 4) as usize];
+        buf[2 + 2 * i] = HEX[(b & 0xf) as usize];
+    }
+    let mut n = 65;
+    if tmp {
+        buf[n..n + 4].copy_from_slice(b".tmp");
+        n += 4;
+    }
+    buf[n] = 0;
+}
+
+/// The file name of a key inside its tenant directory.
+fn file_name(key: &Key, tmp: bool) -> String {
+    let kind = match key.kind {
+        Kind::Session => 's',
+        Kind::Image => 'i',
+    };
+    let end = if tmp { ".tmp" } else { "" };
+    format!("{kind}{}{end}", hex::encode(key.id))
+}
+/// `fstat` of a descriptor. `stat` has the same fields and layout as
+/// `Metadata` on macOS and Linux, so the two are read the same way.
+fn fd_stat(fd: RawFd) -> io::Result<libc::stat> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fstat` fills `st` on success and `fd` is a valid descriptor.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstat` returned 0, so `st` is initialised.
+    Ok(unsafe { st.assume_init() })
 }
 fn own(m: &Metadata) -> bool {
     // SAFETY: geteuid has no preconditions.
@@ -488,13 +534,7 @@ impl Dir {
         self.root.join(hex::encode(tenant))
     }
     fn file(&self, key: &Key, tmp: bool) -> PathBuf {
-        let kind = match key.kind {
-            Kind::Session => 's',
-            Kind::Image => 'i',
-        };
-        let end = if tmp { ".tmp" } else { "" };
-        let name = format!("{kind}{}{end}", hex::encode(key.id));
-        self.tenant(&key.tenant).join(name)
+        self.tenant(&key.tenant).join(file_name(key, tmp))
     }
     /// A tenant directory that is a symlink leads out of the store.
     fn open_file(&self, key: &Key) -> io::Result<(File, Metadata)> {
@@ -586,6 +626,21 @@ pub struct Files {
     /// Tenants whose directory entry is synced. Kept here, because the next
     /// write must repeat a sync that failed after the mkdir.
     synced: HashSet<[u8; 32]>,
+    /// Open tenant directories for `touch` (todo 013). `touch` sets the
+    /// times of a file by name relative to the descriptor, so it does no
+    /// path walk. The descriptor is used only after its path is checked to
+    /// be the same real directory of this user (S6).
+    tenants: Vec<TenantFd>,
+}
+
+/// One open tenant directory, cached for `touch` (todo 013).
+struct TenantFd {
+    hash: [u8; 32],
+    fd: OwnedFd,
+    /// The tenant directory path as a C string, for the S6 `lstat`.
+    path: CString,
+    dev: libc::dev_t,
+    ino: libc::ino_t,
 }
 
 impl Files {
@@ -600,6 +655,7 @@ impl Files {
             used: 0,
             stale: vec![],
             synced: HashSet::new(),
+            tenants: Vec::new(),
         }
     }
     fn dir(&self) -> Result<&Dir, Fault> {
@@ -614,6 +670,7 @@ impl Files {
             self.id = id;
         }
         self.synced.clear();
+        self.tenants.clear();
         self.dir = Some(dir);
         Ok(())
     }
@@ -725,6 +782,136 @@ impl Files {
             e
         }))
     }
+
+    /// S6 and todo 013. Set the last use of the file of `key` with
+    /// `utimensat` on its tenant directory descriptor, by name, with no path
+    /// walk and no allocation. The checks are the same as before: the tenant
+    /// is a real directory of this user and the same one the descriptor
+    /// holds; the file is a regular file of this user with one link (no
+    /// symlink, no hard link); a wrong mode is repaired. `NotFound`: the file
+    /// or the tenant directory is absent.
+    fn touch_in(&mut self, key: &Key, secs: i64) -> io::Result<()> {
+        let mut buf = [0u8; FILE_NAME_MAX + 1];
+        file_name_c(key, false, &mut buf);
+        let fd = self.tenant_fd(key.tenant)?;
+        let name = buf.as_ptr() as *const libc::c_char;
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fd` is an open directory descriptor and `name` is a NUL
+        // terminated name in `buf`. `fstatat` fills `st` on success.
+        if unsafe { libc::fstatat(fd, name, st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fstatat` returned 0, so `st` is initialised.
+        let st = unsafe { st.assume_init() };
+        // SAFETY: `geteuid` has no preconditions.
+        let ours_file = st.st_mode & libc::S_IFMT == libc::S_IFREG
+            && st.st_nlink == 1
+            && st.st_uid == unsafe { libc::geteuid() };
+        ensure(ours_file, ErrorKind::PermissionDenied)?;
+        if st.st_mode & 0o7777 != 0o600 {
+            // A wrong mode is repaired (S6), never refused. Rare: by path.
+            let dir = self
+                .dir
+                .as_ref()
+                .ok_or(io::Error::from(ErrorKind::NotFound))?;
+            let tenant = dir.tenant(&key.tenant);
+            fs::set_permissions(
+                tenant.join(file_name(key, false)),
+                Permissions::from_mode(0o600),
+            )?;
+        }
+        let ts = [libc::timespec {
+            tv_sec: secs,
+            tv_nsec: 0,
+        }; 2];
+        // SAFETY: `fd` is an open directory descriptor, `name` is a NUL
+        // terminated name, and `ts` holds two valid times.
+        if unsafe { libc::utimensat(fd, name, ts.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    /// The tenant directory descriptor for `touch`. Opens it on first use
+    /// with `O_DIRECTORY | O_NOFOLLOW`. A cached descriptor is used only
+    /// while its path is still a real directory of this user with the same
+    /// device and inode (S6); else the tenant is opened again. A wrong mode
+    /// is repaired on the descriptor.
+    fn tenant_fd(&mut self, hash: [u8; 32]) -> io::Result<RawFd> {
+        if let Some(i) = self.tenants.iter().position(|t| t.hash == hash) {
+            let t = &self.tenants[i];
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `t.path` is a NUL terminated path.
+            if unsafe { libc::lstat(t.path.as_ptr(), st.as_mut_ptr()) } == 0 {
+                // SAFETY: `lstat` returned 0, so `st` is initialised.
+                let st = unsafe { st.assume_init() };
+                // SAFETY: `geteuid` has no preconditions.
+                let same = st.st_mode & libc::S_IFMT == libc::S_IFDIR
+                    && st.st_uid == unsafe { libc::geteuid() }
+                    && st.st_dev == t.dev
+                    && st.st_ino == t.ino;
+                if same {
+                    if st.st_mode & 0o7777 != 0o700 {
+                        // SAFETY: `fd` is our checked open directory descriptor.
+                        if unsafe { libc::fchmod(t.fd.as_raw_fd(), 0o700) } != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    return Ok(t.fd.as_raw_fd());
+                }
+            }
+            // The tenant directory was replaced or is not ours: open it again.
+            self.tenants.remove(i);
+        }
+        let dir = self
+            .dir
+            .as_ref()
+            .ok_or(io::Error::from(ErrorKind::NotFound))?;
+        let tenant = dir.tenant(&hash);
+        let c = CString::new(tenant.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+        // SAFETY: `c` is a C string; the flags do not allocate.
+        let raw = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY
+                    | libc::O_DIRECTORY
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `open` returned a new descriptor that this value owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let fmeta = fd_stat(fd.as_raw_fd())?;
+        // SAFETY: `geteuid` has no preconditions.
+        ensure(
+            fmeta.st_mode & libc::S_IFMT == libc::S_IFDIR
+                && fmeta.st_uid == unsafe { libc::geteuid() },
+            ErrorKind::PermissionDenied,
+        )?;
+        if fmeta.st_mode & 0o7777 != 0o700 {
+            // SAFETY: `fd` is our open directory descriptor.
+            if unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        const MAX_TENANT_FDS: usize = 16;
+        if self.tenants.len() >= MAX_TENANT_FDS {
+            self.tenants.remove(0);
+        }
+        let raw = fd.as_raw_fd();
+        self.tenants.push(TenantFd {
+            hash,
+            fd,
+            path: c,
+            dev: fmeta.st_dev as libc::dev_t,
+            ino: fmeta.st_ino as libc::ino_t,
+        });
+        Ok(raw)
+    }
 }
 
 impl Store for Files {
@@ -829,16 +1016,21 @@ impl Store for Files {
         if self.dir.is_none() {
             self.connect()?;
         }
-        let dir = self.dir()?;
-        let set = || {
-            let (file, _) = dir.open_file(key)?;
-            file.set_modified(time(last_use)?)
+        let Ok(secs) = time(last_use)
+            .map(|t| t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64)
+        else {
+            return Err(Fault::Io);
         };
-        match set() {
+        let result = match self.touch_in(key, secs) {
             Ok(()) => Ok(true),
-            Err(e) if e.kind() == ErrorKind::NotFound => dir.check().map(|()| false),
+            Err(e) if e.kind() == ErrorKind::NotFound => self.dir()?.check().map(|()| false),
             Err(e) => Err(self.fail(e)),
+        };
+        if result.is_err() {
+            // The next touch opens the tenant directory again and checks it.
+            self.tenants.clear();
         }
+        result
     }
 
     /// No directory sync: only a power failure can undo the unlink, and C3

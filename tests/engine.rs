@@ -1324,3 +1324,87 @@ fn save_small(files: &mut Files) {
         Ok(Written::Saved { .. }) | Err(Fault::Full)
     ));
 }
+
+#[test]
+fn touch_checks_every_safety_rule_with_the_cached_tenant_descriptor() {
+    // todo 013: `touch` sets the time with `utimensat` on a cached tenant
+    // directory descriptor. The S6 checks must still refuse or repair the
+    // same things as before.
+    let t = Temp::new();
+    let mut files = t.open();
+    let img = key(3, Kind::Image, 5);
+    save(&mut files, &img, b"image");
+    let path = t.file(&img);
+    let mtime = |p: &Path| fs::symlink_metadata(p).unwrap().mtime() as u64;
+
+    // 1. A file replaced by a symlink after the tenant was cached: refused,
+    //    and the other file the link names is not touched.
+    let other = t.base.join("other");
+    fs::write(&other, b"x").unwrap();
+    let other_before = mtime(&other);
+    fs::remove_file(&path).unwrap();
+    symlink(&other, &path).unwrap();
+    assert_eq!(files.touch(&img, now()), Err(Fault::Io));
+    assert_eq!(mtime(&other), other_before, "touch followed a symlink");
+
+    // 2. A second hard link: refused (the store can still write it again).
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, b"image").unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(files.touch(&img, now()), Ok(true));
+    fs::remove_file(&other).unwrap();
+    fs::hard_link(&path, &other).unwrap();
+    assert_eq!(files.touch(&img, now()), Err(Fault::Io));
+    fs::remove_file(&other).unwrap();
+
+    // 3. A wrong mode is repaired, not refused (S6).
+    let time = now() - 100;
+    fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(
+        t.path.join(hex::encode([3u8; 32])),
+        Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert_eq!(files.touch(&img, time), Ok(true));
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+    assert_eq!(
+        fs::metadata(t.path.join(hex::encode([3u8; 32])))
+            .unwrap()
+            .mode()
+            & 0o7777,
+        0o700
+    );
+    assert_eq!(mtime(&path), time);
+
+    // 4. The tenant directory replaced by a new empty one: the cached
+    //    descriptor is dropped, the old file is not touched, Ok(false).
+    let dir = t.path.join(hex::encode([3u8; 32]));
+    let moved = t.base.join("moved");
+    let old = now() - 50;
+    assert_eq!(files.touch(&img, old), Ok(true));
+    fs::rename(&dir, &moved).unwrap();
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(files.touch(&img, now()), Ok(false));
+    assert_eq!(mtime(&moved.join(format!("i{}", hex::encode(img.id)))), old);
+}
+
+#[test]
+fn touch_with_a_replaced_tenant_and_a_symlink_tenant_is_refused() {
+    let t = Temp::filled();
+    let mut files = t.open();
+    // Warm the cached descriptor.
+    assert_eq!(files.touch(&a(), now()), Ok(true));
+    let dir = t.file(&a()).parent().unwrap().to_path_buf();
+    let out = t.base.join("out");
+    fs::rename(&dir, &out).unwrap();
+    symlink(&out, &dir).unwrap();
+    assert_eq!(files.touch(&a(), now()), Err(Fault::Io));
+    let old = fs::metadata(out.join(format!("s{}", hex::encode(a().id))))
+        .unwrap()
+        .mtime() as u64;
+    assert!(now() - old < 5);
+    fs::remove_file(&dir).unwrap();
+    fs::rename(&out, &dir).unwrap();
+    assert_eq!(files.touch(&a(), now()), Ok(true));
+}

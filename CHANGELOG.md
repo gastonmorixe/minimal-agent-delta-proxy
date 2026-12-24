@@ -6,6 +6,7 @@ Notable changes to `delta-proxy`. Versions follow semver.
 
 ### Changed
 
+- The image touches of a session save use `utimensat` on an open tenant directory descriptor (todo 013). 500 image touches take 5.6 ms at the median instead of 13.1 ms on this Mac (release build). The S6 checks are the same: the tenant path is still `lstat`ed on each touch and must be the same real directory of this user as the descriptor, the file is `fstatat`ed with no symlink, the owner and one link are checked, and a wrong mode is repaired.
 - A session save hashes only the new texts (todo 006). The file format version is now 2: the payload is the texts, then the JSON index, then its length. A version 1 file is a clean miss (S4), so the first save after the upgrade reads each session again. The p95 of a save is 6 to 12 ms for 20 MB of text and 12 to 15 ms for 500 images in a local benchmark, below the 20 ms target. The image touches are not changed (todo 006, part B).
 
 ### Upgrade notes
