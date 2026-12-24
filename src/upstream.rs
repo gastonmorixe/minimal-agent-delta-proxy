@@ -11,8 +11,10 @@ use futures_util::future::BoxFuture;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use sha2::{Digest, Sha256};
 
+use crate::auth::{KeyId, PROXY_KEY_HEADER};
 use crate::headers::{
-    filter_and_build_headers, has_gateway_header, HeaderDenyList, TENANT_EXTRA_HEADERS,
+    filter_and_build_headers, has_credential, has_gateway_header, is_auth_header,
+    parse_connection_tokens, HeaderDenyList, TENANT_EXTRA_HEADERS,
 };
 
 pub const UPSTREAM_HEADER: &str = "x-delta-upstream";
@@ -236,7 +238,8 @@ pub fn tenant_id(upstream_url: &str, authorization: &[u8]) -> String {
 }
 
 /// Canonical tenant id over normalized upstream URL, client `Authorization`,
-/// and sorted extra forwarded tenant-scoping `(name, value)` pairs.
+/// and sorted extra forwarded tenant-scoping `(name, value)` pairs. No part can
+/// hold a newline, so two different lists never give the same text.
 pub fn tenant_id_with_headers<'a>(
     upstream_url: &str,
     authorization: &[u8],
@@ -281,11 +284,19 @@ pub struct Target {
 /// gateway header (`headers::GATEWAY_PREFIXES`), and no `X-Delta-Upstream`.
 /// With a gateway header, the default upstream URL also loses its user and
 /// password.
+///
+/// The tenant is the URL, the client `Authorization`, and the forwarded headers
+/// of `TENANT_EXTRA_HEADERS` and `tenant_headers` (from `check_tenant_headers`).
+/// With no credential in `Authorization` or in an `is_auth_header`, two clients
+/// can differ only in a header that the proxy does not know. Then `proxy_key`
+/// is a part of the tenant too.
 pub fn resolve_target(
     default_url: Option<&str>,
     upstream_key: Option<&str>,
     incoming: &HeaderMap,
     deny: &HeaderDenyList,
+    tenant_headers: &[String],
+    proxy_key: &KeyId,
 ) -> Result<Target, TargetError> {
     let mut up_headers = incoming.get_all(UPSTREAM_HEADER).iter();
     let header_upstream = match (up_headers.next(), up_headers.next()) {
@@ -309,15 +320,39 @@ pub fn resolve_target(
         })?,
     };
 
-    let (headers, client_auth) =
+    let (mut headers, client_auth) =
         filter_and_build_headers(incoming, deny, header_upstream.is_none(), upstream_key)
             .map_err(TargetError::BadHeaders)?;
 
-    let mut extra: Vec<(&str, &[u8])> = Vec::new();
-    for name in TENANT_EXTRA_HEADERS {
-        for val in headers.get_all(*name) {
-            extra.push((*name, val.as_bytes()));
+    if !tenant_headers.is_empty() {
+        // As for the built-in names: `Connection` must not change the tenant.
+        let tokens = parse_connection_tokens(incoming).map_err(TargetError::BadHeaders)?;
+        if let Some(name) = tenant_headers.iter().find(|n| tokens.contains(*n)) {
+            return Err(TargetError::BadHeaders(format!(
+                "Connection header must not nominate {name}"
+            )));
         }
+        for (name, val) in headers.iter_mut() {
+            if tenant_headers.iter().any(|n| n == name.as_str()) {
+                val.set_sensitive(true);
+            }
+        }
+    }
+
+    let mut names: Vec<&str> = TENANT_EXTRA_HEADERS.to_vec();
+    names.extend(tenant_headers.iter().map(String::as_str));
+    names.sort_unstable();
+    let mut known = client_auth.is_some_and(has_credential);
+    let mut extra: Vec<(&str, &[u8])> = Vec::new();
+    for name in names {
+        for val in headers.get_all(name) {
+            known |= is_auth_header(name) && has_credential(val);
+            extra.push((name, val.as_bytes()));
+        }
+    }
+    if !known {
+        // No header entry has this name: `x-delta-*` is never forwarded.
+        extra.push((PROXY_KEY_HEADER, proxy_key.as_bytes()));
     }
     let tenant = tenant_id_with_headers(
         &url,
@@ -348,6 +383,63 @@ pub fn resolve_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `resolve_target` with no `tenant_headers` and one proxy key.
+    fn resolve_target(
+        default_url: Option<&str>,
+        upstream_key: Option<&str>,
+        incoming: &HeaderMap,
+        deny: &HeaderDenyList,
+    ) -> Result<Target, TargetError> {
+        let key = KeyId::of(b"k");
+        super::resolve_target(default_url, upstream_key, incoming, deny, &[], &key)
+    }
+
+    /// The text that the tenant id hashes, for each group of headers.
+    #[test]
+    fn test_tenant_id_text_with_proxy_key_and_tenant_headers() {
+        let deny = HeaderDenyList::default();
+        let url = "http://d/v1/chat/completions";
+        let own = ["x-aa".to_string(), "x-zz".to_string()];
+        let key = hex::encode(Sha256::digest(b"k"));
+        let key_line = format!("\nx-delta-proxy-key:{key}");
+        for (headers, own, want) in [
+            (&[][..], &[][..], format!("\n{key_line}")),
+            (&[("x-my-key", "a")], &[], format!("\n{key_line}")),
+            (
+                &[("x-org-id", "o")],
+                &[],
+                format!("\n\nx-org-id:o{key_line}"),
+            ),
+            (
+                &[("authorization", "bearer")],
+                &[],
+                format!("\nbearer{key_line}"),
+            ),
+            (&[("authorization", "Bearer A")], &own, "\nBearer A".into()),
+            (
+                &[("x-zz", "z"), ("x-api-key", "a"), ("x-aa", "1")],
+                &own,
+                "\n\nx-aa:1\nx-api-key:a\nx-zz:z".into(),
+            ),
+            // The operator can list a header that is not a credential.
+            (&[("x-zz", "z")], &own, format!("\n\nx-zz:z{key_line}")),
+        ] {
+            let mut h = HeaderMap::new();
+            for (name, value) in headers {
+                h.append(*name, HeaderValue::from_static(value));
+            }
+            let id = KeyId::of(b"k");
+            let t = super::resolve_target(Some(url), None, &h, &deny, own, &id).unwrap();
+            let want = hex::encode(Sha256::digest(format!("{url}{want}")));
+            assert_eq!(t.tenant, want, "{headers:?}");
+            for name in own {
+                if let Some(v) = t.headers.get(name) {
+                    assert!(v.is_sensitive(), "{name}");
+                }
+            }
+        }
+    }
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -760,9 +852,10 @@ mod tests {
                 wrong.push(name);
             }
             // The tenant id still has the full URL.
+            let key = KeyId::of(b"k");
             let extra: &[(&str, &[u8])] = match TENANT_EXTRA_HEADERS.contains(&name) {
                 true => &[(name, b"v")],
-                false => &[],
+                false => &[(PROXY_KEY_HEADER, key.as_bytes())],
             };
             assert_eq!(t.tenant, tenant_id_with_headers(url, b"", extra), "{name}");
             // The userinfo in `X-Delta-Upstream` belongs to the client.

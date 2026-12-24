@@ -87,7 +87,7 @@ Counters start again at each restart. Snapshots contain no keys, prompts or file
 
 | Path | Mode | Content |
 | --- | --- | --- |
-| `config.jsonc` | `0600` | Optional settings: `port`, `default_upstream_url`, `upstream_key`, `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `cache`, `media_cap_mb` (no effect), `upstream_idle_timeout_secs`, `upstream_total_timeout_secs`, `max_response_mb`, `upstream_allow_private_hosts`, `header_deny_patterns`. |
+| `config.jsonc` | `0600` | Optional settings: `port`, `default_upstream_url`, `upstream_key`, `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `cache`, `media_cap_mb` (no effect), `upstream_idle_timeout_secs`, `upstream_total_timeout_secs`, `max_response_mb`, `upstream_allow_private_hosts`, `header_deny_patterns`, `tenant_headers`. |
 | `keys/proxy-keys.jsonc` | `0600` | Proxy keys: `{"keys": [{"name": "laptop", "key": "<hex>", "enabled": true}]}`. Make a key with `openssl rand -hex 32`. |
 | `logs/` | `0700` | The service (launchd or systemd) writes stdout and stderr here. |
 | `cache/`, `cache.stores` | `0700`, `0600` | The disk layer, and the list of its stores. |
@@ -143,7 +143,7 @@ Two faults in `cache.stores`, the list of stores in the proxy home, need your he
 
 To stop the service on macOS, use `launchctl bootout user/$(id -u)/com.gaston.delta-proxy` (`kill` is not sufficient, launchd starts it again). On Linux, use `systemctl --user stop delta-proxy`.
 
-A tenant is one upstream URL with one client `Authorization` value. Purge reads its id from stdin: the SHA-256 of the URL, a newline and the value. Use the complete URL that the proxy calls, with a lowercase host and `/chat/completions`. For a client that sends no `Authorization`, press only Enter. In bash:
+For most clients, a tenant is one upstream URL with one client `Authorization` value. Purge reads its id from stdin: the SHA-256 of the URL, a newline and the value. Use the complete upstream URL of the setting (`UPSTREAM_URL` or `X-Delta-Upstream`), with a lowercase host and `/chat/completions`. If it has a user and password, keep them. This is also true for a client that sends a gateway header: the proxy then calls the URL without them, but the id uses the full URL. For a client that sends its key in another known auth header, press only Enter, and add the header as described below. For a client that sends no known credential, use the second recipe. In bash:
 
 ```bash
 url=https://api.openai.com/v1/chat/completions
@@ -152,9 +152,36 @@ printf '%s\n%s' "$url" "$auth" | shasum -a 256 | cut -c1-64 | delta-proxy cache 
 unset auth
 ```
 
-The value does not go into the shell history or a process argument. `Deleted files: 0` can mean a wrong URL or value. If you do not know the value, use reset.
+The `Authorization` value does not go into the shell history or a process argument. A URL with a password does go into the history: read it with `read -rsp` too. `Deleted files: 0` can mean a wrong URL or value. If you do not know the value, use reset.
 
-When a request also forwards tenant-scoping headers (`api-key`, `cf-aig-authorization`, `chatgpt-account-id`, `helicone-auth`, `ocp-apim-subscription-key`, `openai-organization`, `openai-project`, `x-anthropic-organization-id`, `x-api-key`, `x-goog-api-key`, `x-litellm-api-key`, `x-org-id`, `x-portkey-api-key`, or `x-xai-token-auth`), each forwarded value is appended after `$auth` as `\n<lowercase-name>:<value>` in ascending ASCII header-name order (wire order for multi-value headers) before SHA-256 hashing. Requests with only `Authorization` hash identically to the recipe above. Only these headers separate tenants: two clients that differ only in another header share one tenant.
+When a request also forwards tenant-scoping headers (`api-key`, `cf-aig-authorization`, `chatgpt-account-id`, `helicone-auth`, `ocp-apim-subscription-key`, `openai-organization`, `openai-project`, `x-anthropic-organization-id`, `x-api-key`, `x-goog-api-key`, `x-litellm-api-key`, `x-org-id`, `x-portkey-api-key`, `x-xai-token-auth`, or a name in `tenant_headers`), each forwarded value is appended after `$auth` as `\n<lowercase-name>:<value>` in ascending ASCII header-name order (wire order for multi-value headers) before SHA-256 hashing. Requests with only `Authorization` hash identically to the recipe above.
+
+**A client with no known credential.** This is a client that sends no `Authorization` and no other known auth header (see the list in [Forwarded headers](#forwarded-headers)), or sends them empty or with only the word `Bearer` or `Basic`. Examples are a client that relies on `UPSTREAM_KEY`, and one that sends its key in a header that the proxy does not know. Its tenant also has the proxy key, as the last line `\nx-delta-proxy-key:<SHA-256 of the proxy key in hex>`, after the headers above. The proxy key itself is not stored or logged. For such a client:
+
+```bash
+url=https://api.openai.com/v1/chat/completions
+auth=   # or the exact value, if the client sends one, for example Bearer
+read -rsp 'Proxy key: ' key; echo
+id=$(printf %s "$key" | shasum -a 256 | cut -c1-64)
+printf '%s\n%s\nx-delta-proxy-key:%s' "$url" "$auth" "$id" | shasum -a 256 | cut -c1-64 | delta-proxy cache purge --tenant-stdin --confirm
+unset key id auth
+```
+
+Version 0.2.3 did not use the proxy key. To purge what it stored for such a client, use the first recipe and press only Enter.
+
+### Which clients share a tenant
+
+Clients in one tenant can continue the sessions and use the images of each other, if they know the ids.
+
+| Clients | Tenant |
+| --- | --- |
+| Different `Authorization` or known auth header | Separate |
+| The same known credential, different proxy keys | Shared |
+| No known credential, different proxy keys | Separate |
+| No known credential, the same proxy key | **Shared**, also if a header that the proxy does not know has different values |
+| The same known credential, and a different value in a header that the proxy does not know | **Shared** |
+
+If your clients send their key in a header that the proxy does not know, for example `x-my-key`, add its name to `tenant_headers`. Then clients with different values are separate in the last two rows too. Without this setting, give each client its own proxy key. That does not help in the last row. After a change of `tenant_headers`, each client that sends the header sends its full history again once.
 
 ## Environment Variables
 
@@ -179,6 +206,7 @@ When a request also forwards tenant-scoping headers (`api-key`, `cf-aig-authoriz
 | `MAX_RESPONSE_MB` | `64` | Cap on the bytes of one upstream reply on the delta route. Over the cap: SSE error event `upstream_too_large`, no commit. |
 | `UPSTREAM_ALLOW_PRIVATE_HOSTS` | empty | Comma list of exact hosts (`host` matches every port, `host:port` one port) that may be on a loopback, private, link-local or other blocked address (self-host). Every other host keeps the guard. See "Upstream address guard". The old `UPSTREAM_ALLOW_PRIVATE` refuses to start. |
 | `HEADER_DENY_PATTERNS` | empty | Extra regex deny list for forwarded client header names (full-name match, ASCII case-insensitive). Accepts a JSON array (`["x-a-[0-9]{1,3}", "x-b-.*"]`), newline list, or `;` list. Config: `header_deny_patterns`. Invalid syntax or limits refuse to start. |
+| `TENANT_HEADERS` | empty | Names of more credential headers of your clients, for example `x-my-key`. These are exact names, not patterns. Clients with different values get separate tenants, and the values are redacted from upstream errors. Same list forms as `HEADER_DENY_PATTERNS`. Config: `tenant_headers`. A name that is not valid, or a header that the proxy does not forward, refuses to start. |
 
 ## Headers
 
@@ -190,7 +218,7 @@ When a request also forwards tenant-scoping headers (`api-key`, `cf-aig-authoriz
 | `Content-Encoding` | Request | Optional (`gzip`) | Gzip-encoded bodies decompress automatically before body limit checks. Never forwarded. |
 | `x-delta-session-ttl` | Request | `SESSION_TTL_SECS` | Idle lifetime in seconds of the session of this request only, clamped to 60 s .. `SESSION_TTL_SECS`. It never changes the lifetime of another session. Never forwarded. |
 | `x-delta-media-ttl` | Request | `MEDIA_TTL_SECS` | Lifetime in seconds of the images in this request and its session, clamped to 60 s .. `MEDIA_TTL_SECS`. It can extend the lifetime of an image but not shorten it. Never forwarded. |
-| Other client headers | Request | Forwarded via 3-layer deny list | Client headers such as `User-Agent`, `x-opencode-*`, `x-org-id`, `http-referer`, `x-title`, `x-api-key`, `api-key`, `x-goog-api-key`, and `x-xai-token-auth` are forwarded in exact multi-value order. See "Forwarded headers" below for the deny list and the limits. After filtering, the proxy forces `Content-Type: application/json` and `Accept-Encoding: identity`. A header over a limit gets 400 `bad_headers`. So does a `Connection` header with an invalid token, or one that names `Authorization`, an auth or tenant header (such as `x-api-key` or `x-org-id`), `x-delta-*`, `x-proxy-*`, `Host`, `Content-Length` or `Content-Type`. |
+| Other client headers | Request | Forwarded via 3-layer deny list | Client headers such as `User-Agent`, `x-opencode-*`, `x-org-id`, `http-referer`, `x-title`, `x-api-key`, `api-key`, `x-goog-api-key`, and `x-xai-token-auth` are forwarded in exact multi-value order. See "Forwarded headers" below for the deny list and the limits. After filtering, the proxy forces `Content-Type: application/json` and `Accept-Encoding: identity`. A header over a limit gets 400 `bad_headers`. So does a `Connection` header with an invalid token, or one that names `Authorization`, an auth or tenant header (such as `x-api-key`, `x-org-id` or a name in `tenant_headers`), `x-delta-*`, `x-proxy-*`, `Host`, `Content-Length` or `Content-Type`. |
 | `x-delta-proxy` | Response | `1` | Added to streaming responses from passthrough and delta routes. |
 
 ### Forwarded headers
@@ -200,10 +228,12 @@ The proxy forwards each client header, except these:
 | Layer | Not forwarded |
 | --- | --- |
 | Safety (always) | `connection` and each header that it names, `keep-alive`, `proxy-connection`, `proxy-authenticate`, `proxy-authorization`, `proxy-authentication-info`, `te`, `trailer`, `transfer-encoding`, `upgrade`, `close`, `host`, `content-length`, `expect`, `content-encoding`, `accept-encoding`, `content-type`, HTTP/2 pseudo-headers (`:*`), `x-delta-*`, `x-proxy-*` |
-| Privacy (always) | `forwarded`, `via`, `x-forwarded-*`, `x-real-ip`, `x-client-ip`, `true-client-ip`, `fastly-client-ip`, `cf-*` except `cf-aig-*`, `cdn-loop`, `x-envoy-*`, `cookie`, `origin`, `referer`, `sec-fetch-*`, `sec-ch-ua*` |
+| Privacy (always) | `forwarded`, `via`, `x-forwarded-*`, `x-real-ip`, `x-client-ip`, `true-client-ip`, `fastly-client-ip`, `cf-*` except `cf-aig-*`, `cdn-*`, `tailscale-*`, `x-envoy-*`, `cookie`, `origin`, `referer`, `sec-fetch-*`, `sec-ch-ua*` |
 | Yours | Each name that a pattern in `header_deny_patterns` matches. A pattern cannot stop `Authorization`. |
 
 `cf-aig-*` headers are for [Cloudflare AI Gateway](https://developers.cloudflare.com/ai-gateway/glossary/). The client sets them, so the proxy forwards them.
+
+> **Warning:** `cf-aig-*` and the credential headers of a vendor, such as `x-api-key` or `x-goog-api-key`, go to the upstream of the request. When the client sends no `X-Delta-Upstream`, that is the **default** upstream, also if the key belongs to another provider. The proxy does not check that a key and an upstream belong together.
 
 A request over one of these limits gets 400 `bad_headers`:
 
@@ -215,7 +245,8 @@ A request over one of these limits gets 400 `bad_headers`:
 | Names and values of all forwarded headers | 64 KiB (65,536 bytes) |
 | Names in `Connection` | 64 |
 
-- The auth headers are `Authorization`, `api-key`, `cf-aig-authorization`, `helicone-auth`, `ocp-apim-subscription-key`, `x-api-key`, `x-goog-api-key`, `x-litellm-api-key`, `x-portkey-api-key` and `x-xai-token-auth`. Their values are redacted from upstream error messages.
+- The auth headers are `Authorization`, `api-key`, `cf-aig-authorization`, `helicone-auth`, `ocp-apim-subscription-key`, `x-api-key`, `x-goog-api-key`, `x-litellm-api-key`, `x-portkey-api-key` and `x-xai-token-auth`.
+- The values of the auth headers are redacted from upstream error messages. So are the values of `tenant_headers`, and of each forwarded header with `auth`, `credential`, `key`, `password`, `secret` or `token` in its name. A value shorter than 8 bytes is not redacted. If your credential header has another name, add it to `tenant_headers`. The plain route does not change a reply with a 2xx status, so an error inside such a reply is not redacted there.
 - `Authorization` and the headers that are not forwarded do not count in the number and in the total.
 - The HTTP server has its own, higher limits for all headers of a request: 100 headers and about 400 KiB. Above them it replies 431.
 - A value that is not ASCII, for example `X-Title: Café`, is forwarded byte for byte. An auth header, `Connection` or `X-Delta-Upstream` with such a value gets 400.

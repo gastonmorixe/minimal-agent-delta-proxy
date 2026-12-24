@@ -7,14 +7,16 @@ Notable changes to `delta-proxy`. Versions follow semver.
 ### Added
 
 - The proxy forwards the client headers to the upstream, on the delta and the passthrough route. Before, only `Authorization` went upstream. So `User-Agent`, `x-api-key`, `x-org-id`, `x-opencode-*`, `http-referer` and `x-title` now arrive, and a header with more than one value keeps its order. A value that is not ASCII is forwarded byte for byte.
-- Some headers are never forwarded: hop-by-hop and framing headers, each header that `Connection` names, `x-delta-*`, `x-proxy-*`, `cookie`, `origin`, `referer`, and the headers of proxies and browsers (`cf-*`, `cdn-loop`, `x-forwarded-*`, `via`, `sec-fetch-*`, `sec-ch-ua*` and others). The `cf-aig-*` headers of Cloudflare AI Gateway are forwarded. The README has the full list.
+- Some headers are never forwarded: hop-by-hop and framing headers, each header that `Connection` names, `x-delta-*`, `x-proxy-*`, `cookie`, `origin`, `referer`, and the headers of proxies and browsers (`cf-*`, `cdn-*`, `tailscale-*`, `x-forwarded-*`, `via`, `sec-fetch-*`, `sec-ch-ua*` and others). The `cf-aig-*` headers of Cloudflare AI Gateway are forwarded. The README has the full list.
 - `header_deny_patterns` (`HEADER_DENY_PATTERNS`): regular expressions for more header names that the proxy must not forward. A pattern must match the full name, and case is ignored. An invalid pattern refuses to start.
+- `tenant_headers` (`TENANT_HEADERS`): names of more credential headers of your clients, for example `x-my-key`. Clients with different values cannot share a session or an image, and the values are redacted from upstream errors.
 - 400 `bad_headers`: a second `Authorization`, a `Connection` header that is invalid or names a protected header, an auth header that is not ASCII, or a header over a limit. The limits are 32 KiB for the value of an auth header, 8 KiB for any other value, 64 forwarded headers, and 64 KiB for all of them. `Authorization` does not count in the last two.
 - The SSE error event of a delta stream has `provider_code`, `provider_type` and `type` when the provider sent an error event with a usable code or type. Before, the client saw only `upstream_error`, so it could retry a billing error with no limit. `code` and `message` did not change.
 
 ### Changed
 
 - The tenant id also covers `api-key`, `cf-aig-authorization`, `chatgpt-account-id`, `helicone-auth`, `ocp-apim-subscription-key`, `openai-organization`, `openai-project`, `x-anthropic-organization-id`, `x-api-key`, `x-goog-api-key`, `x-litellm-api-key`, `x-org-id`, `x-portkey-api-key` and `x-xai-token-auth`, when they are forwarded. Two clients with different values cannot share a session or an image.
+- When a request has no known credential, the tenant id also covers the proxy key, as a SHA-256 digest. So two clients with different proxy keys that send their own key in a header that the proxy does not know, such as `x-my-key`, cannot share a session or an image. The known credentials are `Authorization` and the auth headers in the README. An empty value, or only the word `Bearer` or `Basic`, is not a credential.
 - `UPSTREAM_KEY` is not used when the client sends `api-key`, `ocp-apim-subscription-key`, `x-api-key`, `x-goog-api-key`, `x-litellm-api-key` or `x-xai-token-auth`.
 - `UPSTREAM_KEY` is also not used when the client sends a gateway header: any name that starts with `cf-aig-`, `helicone-`, `x-headroom-` or `x-portkey-`. Such a header can tell the gateway to send the key to another host. For the same reason, the proxy then removes a user and password from `UPSTREAM_URL`. The tenant id does not change. The headers are still forwarded.
 - The proxy always sends `Accept-Encoding: identity` to the upstream.
@@ -24,17 +26,35 @@ Notable changes to `delta-proxy`. Versions follow semver.
 ### Security
 
 - The message of an upstream error is redacted before it is cut to 1 KiB. Before, the start of a key at the cut could stay in the message.
-- The redaction also covers `Basic` credentials, a scheme in any case (`bearer`), the other auth headers, and the user, password and query values of the upstream URL. An error code that contains a credential, or 8 or more bytes of one, or that does not look like an error code, becomes `upstream_error`. Values shorter than 8 bytes are not redacted.
-- An SSE error event that arrived in more than one part could reach the client in part, with the message of the provider and no redaction. The proxy now holds an incomplete line back. It also finds an error event with its JSON over more than one `data:` line, and does not forward an error event that the end of the body cuts.
+- The redaction also covers `Basic` credentials, a scheme in any case (`bearer`), the other auth headers, `tenant_headers`, each forwarded header with `auth`, `credential`, `key`, `password`, `secret` or `token` in its name, and the user, password and query values of the upstream URL. An error code that contains a credential, or 8 or more bytes of one, or that does not look like an error code, becomes `upstream_error`. Five public codes, such as `insufficient_quota`, always pass. Values shorter than 8 bytes are not redacted. With a gateway header, the user and password of `UPSTREAM_URL` are not redacted: see "Known limits" below.
+- An SSE error event that arrived in more than one part could reach the client in part, with the message of the provider and no redaction. The proxy now holds an incomplete line back. It also finds an error event with its JSON over more than one `data:` line, and does not forward an error event that the end of the body cuts. The exceptions are in "Known limits" below.
+
+### Known limits
+
+In these cases, a client with a valid proxy key can see a secret that the provider repeats. It is not known if a real provider sends these forms.
+
+1. The request has a gateway header, and `UPSTREAM_URL` has a user and password. The proxy does not send them, and it does not redact them if the upstream prints them in an error.
+2. A `data:` line that is plain text, for example `data: bad key <key>`, goes to the client at its newline, also if the turn then fails.
+3. After a complete reply, the end of the body cuts an error event in a number, directly after `-`, `.` or `e`. The client gets the cut line.
+4. The JSON of an error event is complete, but the proxy cannot read it: half an emoji (`\ud83d`), a number such as `1e999`, or 200 levels of arrays. The client gets the event, and with `[DONE]` after it the turn is stored. The proxy also does not find an error object inside an array.
+5. The plain route does not change a reply with a 2xx status. An error inside such a reply is not redacted.
+6. A credential is in a header whose name does not look like one, for example `x-user`. Add the name to `tenant_headers`.
+
+Two clients can also share sessions and images in these cases. The setting `tenant_headers` separates them:
+
+1. They have the same proxy key and no known credential, and differ only in a header that the proxy does not know.
+2. They have the same known credential, and differ only in a header that the proxy does not know. Different proxy keys do not separate them.
 
 ### Upgrade notes
 
+- With the minimal-agent CLI, upgrade the proxy first, then the CLI. For a rollback, do the CLI first, then the proxy. The previous CLI (`63b4f1c`) with this proxy had no regression in the tested cases. A newer CLI that sends a native provider (`--provider`) through proxy 0.2.3 or older works only if the provider needs just `Authorization: Bearer`. Other providers fail with 400 or 401, for example `opencode-go` with `MissingSessionID`. The tests used local processes and a fake upstream, not a deployed proxy or a real provider.
 - No config change is necessary. For a client that sends only `Authorization`, the tenant id is the same, and its sessions on disk stay valid.
 - A client that already sends one of the tenant headers above gets a new tenant id. Each of its open sessions gets 409 `session_unknown` and sends its full history again once.
+- A client that sends no known credential also gets a new tenant id, with the same cost. This includes each client that relies on `UPSTREAM_KEY`. After that, a change of its proxy key costs one more full resend. The old files stay on disk until they expire. The README has the new purge recipe.
 - A client that sends gateway headers and relies on `UPSTREAM_KEY` must now send the provider key itself, in `Authorization`. Without it, the upstream usually answers 401.
 - With a user and password in `UPSTREAM_URL`, a client that sends gateway headers and no `Authorization` no longer sends these credentials. An upstream that needs them answers 401.
 - A provider that sends invalid SSE can now fail a turn that completed in 0.2.3. This applies to a raw newline inside a JSON string, and to JSON over more than one line with `data:` only on the first line. If such an event comes before the reply is complete, the turn fails with `upstream_error` and is not stored. In 0.2.3 the turn completed, but the text of that event was not in the stored reply. A retry fails again if the provider sends the same form.
-- The upstream now sees the real `User-Agent` and the other headers of the client. To stop a header, add it to `header_deny_patterns`.
+- **Existing clients send more to the provider, with no change in the client.** Version 0.2.3 sends only `Authorization` and `Content-Type` to the provider. With this version, the headers that a client already sends, and that the proxy dropped before, go to the provider: the real `User-Agent`, and also keys such as `x-api-key`. They go to the default upstream when the client sends no `X-Delta-Upstream`. To stop a header, add it to `header_deny_patterns`.
 
 ## 0.2.3 - 2026-12-24
 

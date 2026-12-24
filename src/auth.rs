@@ -2,6 +2,23 @@
 
 use sha2::{Digest, Sha256};
 
+pub const PROXY_KEY_HEADER: &str = "x-delta-proxy-key";
+
+/// The identity of the proxy key of a request: its sha256 in hex. Not the name,
+/// because a name can change. It has no `Debug`, so that no log gets it.
+#[derive(Clone)]
+pub struct KeyId(String);
+
+impl KeyId {
+    pub fn of(key: &[u8]) -> Self {
+        Self(hex::encode(sha256_raw(key)))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
 /// One accepted proxy key. `name` is for logs only.
 #[derive(Clone, Debug)]
 pub struct ProxyKey {

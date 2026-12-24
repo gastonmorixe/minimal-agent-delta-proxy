@@ -103,6 +103,26 @@ pub fn is_auth_header(name: &str) -> bool {
     PRIMARY_AUTH_HEADERS.contains(&name) || GATEWAY_AUTH_HEADERS.contains(&name)
 }
 
+/// Parts of a header name that show a credential.
+const CREDENTIAL_NAME_PARTS: &[&str] =
+    &["auth", "credential", "key", "password", "secret", "token"];
+
+/// True when `name` (lowercase ASCII) holds a credential, or looks like it does.
+/// A client can select the name of its auth header, so the lists above cannot
+/// have each name. Use this only to hide a value: a false match then costs a
+/// `[redacted]` in an error message.
+pub fn is_credential_name(name: &str) -> bool {
+    is_auth_header(name) || CREDENTIAL_NAME_PARTS.iter().any(|p| name.contains(p))
+}
+
+/// True when the value of an auth header can identify a client. A client with an
+/// empty key sends an empty value, or a scheme with nothing after it.
+pub fn has_credential(value: &HeaderValue) -> bool {
+    let value = value.as_bytes().trim_ascii();
+    let schemes: [&[u8]; 3] = [b"", b"basic", b"bearer"];
+    !schemes.iter().any(|s| value.eq_ignore_ascii_case(s))
+}
+
 /// True when `headers` contains at least one primary non-Authorization auth header.
 pub fn has_primary_auth_header(headers: &HeaderMap) -> bool {
     PRIMARY_AUTH_HEADERS
@@ -152,9 +172,14 @@ pub fn is_builtin_safety_denied(name: &str) -> bool {
 /// The Cloudflare edge adds `cf-*` headers. But a client sends `cf-aig-*` to
 /// Cloudflare AI Gateway, so these are forwarded:
 /// https://developers.cloudflare.com/ai-gateway/glossary/
+///
+/// Tailscale Serve adds `tailscale-*`, for example the login name of the user:
+/// https://tailscale.com/docs/features/tailscale-serve
 pub fn is_builtin_privacy_denied(name: &str) -> bool {
     if name.starts_with("x-forwarded-")
         || (name.starts_with("cf-") && !name.starts_with("cf-aig-"))
+        || name.starts_with("cdn-")
+        || name.starts_with("tailscale-")
         || name.starts_with("x-envoy-")
         || name.starts_with("sec-fetch-")
         || name.starts_with("sec-ch-ua")
@@ -169,7 +194,6 @@ pub fn is_builtin_privacy_denied(name: &str) -> bool {
             | "x-client-ip"
             | "true-client-ip"
             | "fastly-client-ip"
-            | "cdn-loop"
             | "cookie"
             | "origin"
             | "referer"
@@ -283,6 +307,36 @@ impl HeaderDenyList {
     pub fn is_empty(&self) -> bool {
         self.pattern_count == 0
     }
+}
+
+/// Check the `tenant_headers` setting. Returns the lowercase names, sorted,
+/// without the names that already separate tenants. Err: a name is not a header
+/// name, or the proxy does not forward that header, so it cannot separate.
+pub fn check_tenant_headers(
+    names: &[String],
+    deny: &HeaderDenyList,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for (i, raw) in names.iter().enumerate() {
+        let name = HeaderName::from_bytes(raw.trim().as_bytes())
+            .map_err(|_| format!("tenant_headers[{i}]: not a header name"))?;
+        let lower = name.as_str();
+        if lower == "authorization" || TENANT_EXTRA_HEADERS.contains(&lower) {
+            continue;
+        }
+        if is_builtin_safety_denied(lower)
+            || is_builtin_privacy_denied(lower)
+            || deny.is_custom_denied(lower)
+        {
+            return Err(format!(
+                "tenant_headers[{i}]: the proxy does not forward this header"
+            ));
+        }
+        out.push(lower.to_string());
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
 }
 
 fn trim_http_ows(mut bytes: &[u8]) -> &[u8] {
@@ -412,7 +466,7 @@ pub fn filter_and_build_headers<'a>(
             ));
         }
         let mut v = value.clone();
-        if auth {
+        if is_credential_name(lower) {
             v.set_sensitive(true);
         }
         out.append(name.clone(), v);
@@ -505,6 +559,9 @@ mod tests {
             "cf-ray",
             "cf-visitor",
             "cdn-loop",
+            "cdn-other",
+            "tailscale-user-login",
+            "tailscale-user-name",
             "x-envoy-internal",
             "cookie",
             "origin",
@@ -945,6 +1002,44 @@ mod tests {
                 filter_and_build_headers(&h, &HeaderDenyList::default(), false, None).unwrap();
             assert!(out.get(name).unwrap().is_sensitive(), "{name}");
             assert!(TENANT_EXTRA_HEADERS.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_only_names_that_look_like_a_credential_are_sensitive() {
+        let sensitive = |name: &'static str| {
+            let h = one_header(name, b"v");
+            let (out, _) =
+                filter_and_build_headers(&h, &HeaderDenyList::default(), false, None).unwrap();
+            out.get(name).unwrap().is_sensitive()
+        };
+        for name in [
+            "x-my-key",
+            "x-access-token",
+            "x-client-secret",
+            "x-upstream-auth",
+            "x-db-password",
+            "x-credential-id",
+        ] {
+            assert!(sensitive(name), "{name}");
+        }
+        for name in [
+            "accept",
+            "anthropic-beta",
+            "anthropic-version",
+            "cf-aig-metadata",
+            "chatgpt-account-id",
+            "http-referer",
+            "openai-organization",
+            "user-agent",
+            "x-opencode-client",
+            "x-opencode-project",
+            "x-opencode-session",
+            "x-org-id",
+            "x-stainless-lang",
+            "x-title",
+        ] {
+            assert!(!sensitive(name), "{name}");
         }
     }
 

@@ -80,6 +80,7 @@ CPU work on large bodies (steps 1 and 3) runs in `spawn_blocking`.
 
 - **`Msg`** is the JSON text of one message with the base64 data cut out, plus the position of each image. The positions are not in the JSON, because client content can look like a reference.
 - **`Image`** is one shared buffer: the base64 text, a newline and the media type. The image file has the same payload.
+- **The tenant id** (`tenant_id_with_headers`) is the SHA-256 of the upstream URL, a newline and the client `Authorization`, then one line `\n<name>:<value>` for each forwarded header of `TENANT_EXTRA_HEADERS` and `tenant_headers`, sorted by name. If neither `Authorization` nor a known auth header holds a credential, the last line is `\nx-delta-proxy-key:<hex SHA-256 of the proxy key>`. No value can hold a newline, and `x-delta-*` is never forwarded, so this line cannot be equal to a header line. `require_proxy_key` gives the digest to the handlers as a `KeyId`.
 - **`Key`** is the SHA-256 of the tenant id, the kind (session or image), and the SHA-256 of the session id or of the image bytes.
 - **`Entry`** is one row of the index: the RAM copy if there is one, its version and times, and what is known about its file. An entry is `saved` when the file has the same version and a sufficient TTL.
 
@@ -204,7 +205,7 @@ A task reads the upstream and writes to a channel of 32 items. The response has 
 | upstream status | provider code or `upstream_error` | The upstream refused the request. A 4xx or 5xx keeps its status and `retry-after`. Any other status gives 502. |
 | 200, then an SSE error event | `upstream_timeout`, `upstream_too_large`, `upstream_error` | The delta stream failed before the reply was complete. |
 
-Errors have the form `{"error": {"code", "message"}}`. The two 409 codes have `"type": "delta_conflict"` and no message. A refusal by the upstream has `"type": "upstream_error"` and `upstream_status`. Its `code` is the provider code only if the rule for a provider word below permits it. Its message is cut to 1 KiB, with the client credential and the credentials in the upstream URL redacted. After 409 or 422, the client sends its full history with all images.
+Errors have the form `{"error": {"code", "message"}}`. The two 409 codes have `"type": "delta_conflict"` and no message. A refusal by the upstream has `"type": "upstream_error"` and `upstream_status`. Its `code` is the provider code only if the rule for a provider word below permits it. Its message is cut to 1 KiB. Before the cut, the proxy redacts the values of the credential headers that it sent (`Authorization`, the known auth headers, `tenant_headers`, and each name that `is_credential_name` finds, such as `x-my-key`), and the user, password and query values of the URL that it called. It does not redact a value shorter than 8 bytes. With a gateway header, the called URL has no user and password, so those of `UPSTREAM_URL` are not redacted. The other known limits are in the [changelog](../CHANGELOG.md). After 409 or 422, the client sends its full history with all images.
 
 If the delta stream fails because the provider sent an error event, `error` has up to three more fields. `code` stays `upstream_error` and the message stays fixed: the proxy does not send the message of the provider.
 

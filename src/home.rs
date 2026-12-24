@@ -31,9 +31,12 @@ pub const CONFIG_TEMPLATE: &str = r#"// delta-proxy config (JSONC: comments and 
   // "upstream_allow_private_hosts": [],                  // env UPSTREAM_ALLOW_PRIVATE_HOSTS (comma list: exact host or host:port that may be private)
   // Extra regex deny list for forwarded client header names (full-name match, ASCII case-insensitive).
   // All client headers are forwarded, except the names in this list and the names that a Connection header has.
-  // Always denied: connection, keep-alive, proxy-connection, proxy-authenticate, proxy-authorization, proxy-authentication-info, te, trailer, transfer-encoding, upgrade, close, host, content-length, expect, content-encoding, accept-encoding, content-type, x-delta-*, x-proxy-*, forwarded, via, x-forwarded-*, x-real-ip, x-client-ip, true-client-ip, fastly-client-ip, cf-*, cdn-loop, x-envoy-*, cookie, origin, referer, sec-fetch-*, sec-ch-ua*.
+  // Always denied: connection, keep-alive, proxy-connection, proxy-authenticate, proxy-authorization, proxy-authentication-info, te, trailer, transfer-encoding, upgrade, close, host, content-length, expect, content-encoding, accept-encoding, content-type, x-delta-*, x-proxy-*, forwarded, via, x-forwarded-*, x-real-ip, x-client-ip, true-client-ip, fastly-client-ip, cf-*, cdn-*, tailscale-*, x-envoy-*, cookie, origin, referer, sec-fetch-*, sec-ch-ua*.
   // Exception: cf-aig-* (Cloudflare AI Gateway) is forwarded. The proxy sets its own content-type and accept-encoding.
   // "header_deny_patterns": [],                           // env HEADER_DENY_PATTERNS (JSON array, newline, or ';' list)
+  // More credential headers of your clients, for example ["x-my-key"]. Clients with different values never share
+  // a session or an image, and the values are redacted from upstream errors.
+  // "tenant_headers": [],                                 // env TENANT_HEADERS (JSON array, newline, or ';' list)
 }
 "#;
 

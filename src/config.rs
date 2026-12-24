@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::auth::ProxyKey;
-use crate::headers::HeaderDenyList;
+use crate::headers::{check_tenant_headers, HeaderDenyList};
 use crate::home;
 use crate::jsonc::read_jsonc;
 use crate::upstream::{normalize_allowed_host, normalize_upstream};
@@ -175,6 +175,9 @@ pub struct Config {
     pub upstream_allow_private_hosts: Vec<String>,
     /// Extra regex deny list (Layer 3) for forwarded client header names.
     pub header_deny: HeaderDenyList,
+    /// More credential headers of the clients (lowercase). They separate
+    /// tenants, as `headers::TENANT_EXTRA_HEADERS` do, and are redacted.
+    pub tenant_headers: Vec<String>,
 }
 
 const KNOWN_CONFIG_FIELDS: &[&str] = &[
@@ -191,6 +194,7 @@ const KNOWN_CONFIG_FIELDS: &[&str] = &[
     "max_response_mb",
     "upstream_allow_private_hosts",
     "header_deny_patterns",
+    "tenant_headers",
     // Removed: known only so that the loader can refuse it with a message.
     "upstream_allow_private",
 ];
@@ -212,6 +216,7 @@ struct FileConfig {
     upstream_allow_private_hosts: Option<Vec<String>>,
     /// Read by `pattern_list`: a serde type error would quote the value.
     header_deny_patterns: Option<Value>,
+    tenant_headers: Option<Value>,
     /// Removed key. Any value refuses to start.
     upstream_allow_private: Option<serde_json::Value>,
 }
@@ -330,19 +335,23 @@ fn pattern_list(name: &str, v: Value) -> Result<Vec<String>, String> {
     items.into_iter().enumerate().map(item).collect()
 }
 
-/// Parse `HEADER_DENY_PATTERNS` from JSON array, newline-separated, or
-/// semicolon-separated format. Never splits on commas (regex quantifiers like `{1,3}`).
 fn parse_header_deny_env(raw: &str) -> Result<Vec<String>, String> {
+    parse_env_list("HEADER_DENY_PATTERNS", raw)
+}
+
+/// Parse the env var `name` from JSON array, newline-separated, or
+/// semicolon-separated format. Never splits on commas (regex quantifiers like `{1,3}`).
+fn parse_env_list(name: &str, raw: &str) -> Result<Vec<String>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
     if trimmed.starts_with('[') {
         match serde_json::from_str::<Value>(trimmed) {
-            Ok(v) => return pattern_list("HEADER_DENY_PATTERNS", v),
+            Ok(v) => return pattern_list(name, v),
             // No header name has a `"`, so this is a broken JSON array.
             Err(e) if trimmed.contains('"') => {
-                return Err(format!("HEADER_DENY_PATTERNS: invalid JSON array: {e}"));
+                return Err(format!("{name}: invalid JSON array: {e}"));
             }
             // A character class, such as `[a-z]-foo`.
             Err(_) => {}
@@ -443,6 +452,21 @@ pub fn load_config(
             header_deny.len()
         ));
     }
+    let file_tenant_headers = match file.tenant_headers {
+        Some(v) => pattern_list("tenant_headers", v)?,
+        None => Vec::new(),
+    };
+    let raw_tenant_headers = match env("TENANT_HEADERS") {
+        Some(raw) => parse_env_list("TENANT_HEADERS", &raw)?,
+        None => file_tenant_headers,
+    };
+    let tenant_headers = check_tenant_headers(&raw_tenant_headers, &header_deny)?;
+    if !tenant_headers.is_empty() {
+        notes.push(format!(
+            "tenant_headers: {} header(s) separate tenants",
+            tenant_headers.len()
+        ));
+    }
     let proxy_keys = load_proxy_keys(&home::keys_path(home), env)?;
     if proxy_keys.is_empty() {
         notes.push(
@@ -468,6 +492,7 @@ pub fn load_config(
             max_response_bytes,
             upstream_allow_private_hosts,
             header_deny,
+            tenant_headers,
         },
         port,
         notes,
@@ -871,6 +896,56 @@ mod tests {
         let env = |k: &str| (k == "HEADER_DENY_PATTERNS").then(|| r#"[""]"#.to_string());
         assert!(load_config(&home, &env).is_err());
 
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_config_tenant_headers() {
+        let home = test_home("tenantheaders");
+        init_home(&home).unwrap();
+        assert!(load_config(&home, &no_env)
+            .unwrap()
+            .0
+            .tenant_headers
+            .is_empty());
+        let write = |list: &str| {
+            let text = format!(r#"{{"tenant_headers": {list}}}"#);
+            std::fs::write(home::config_path(&home), text).unwrap();
+        };
+        // Lowercase, sorted, and each name one time. A header that already
+        // separates tenants is left out.
+        write(r#"["X-Two", " x-my-key ", "x-two", "x-api-key", "Authorization"]"#);
+        let (cfg, _, notes) = load_config(&home, &no_env).unwrap();
+        assert_eq!(cfg.tenant_headers, ["x-my-key", "x-two"]);
+        assert!(!notes.iter().any(|n| n.contains("unknown")), "{notes:?}");
+        assert!(
+            notes.iter().any(|n| n.contains("tenant_headers: 2")),
+            "{notes:?}"
+        );
+        // The env var wins, in each form.
+        for list in [r#"["x-a", "x-b"]"#, "x-a;x-b", "x-a\nx-b"] {
+            let env = move |k: &str| (k == "TENANT_HEADERS").then(|| list.to_string());
+            let cfg = load_config(&home, &env).unwrap().0;
+            assert_eq!(cfg.tenant_headers, ["x-a", "x-b"], "{list}");
+        }
+        // Not a header name, or a header that never goes to the upstream.
+        for bad in [
+            "98765",
+            "[98765]",
+            r#"[""]"#,
+            r#"["x-98765,x-b"]"#,
+            r#"["cookie"]"#,
+            r#"["x-delta-98765"]"#,
+            r#"["content-type"]"#,
+        ] {
+            write(bad);
+            let err = load_config(&home, &no_env).err().expect(bad);
+            assert!(err.contains("tenant_headers"), "{bad}: {err}");
+            assert!(!err.contains("98765"), "no value in the error: {err}");
+        }
+        write(r#"["x-my-key"], "header_deny_patterns": ["x-my-.*"]"#);
+        let err = load_config(&home, &no_env).err().expect("denied header");
+        assert!(err.contains("tenant_headers[0]"), "{err}");
         let _ = std::fs::remove_dir_all(&home);
     }
 

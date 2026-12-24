@@ -1406,12 +1406,11 @@ async fn e2e_header_forwarding_deny_patterns_and_redaction() {
                 let req: Value = serde_json::from_slice(&body).unwrap();
                 let text = req["messages"][0]["content"].as_str().unwrap_or("");
                 if text.contains("ECHO_ERR") {
-                    let api_key = headers
-                        .get("x-api-key")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("");
+                    let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+                    let api_key = get("x-api-key").unwrap_or("");
+                    let my_key = get("x-my-key").unwrap_or("");
                     let msg = format!(
-                        "bad key {api_key} bad pass url-pass-e2e99 bad query query-key-e2e99"
+                        "bad key {api_key} {my_key} bad pass url-pass-e2e99 bad query query-key-e2e99"
                     );
                     let err = json!({"error": {"code": "auth_error", "message": msg}});
                     return (StatusCode::UNAUTHORIZED, err.to_string()).into_response();
@@ -1445,6 +1444,8 @@ async fn e2e_header_forwarding_deny_patterns_and_redaction() {
         .header("x-api-key", "e2e-x-api-key-9999")
         .header("x-drop-12", "must-strip")
         .header("cf-ray", "must-strip-cf")
+        .header("cookie", "sid=must-strip")
+        .header("x-proxy-id", "must-strip")
         .json(&json!({
             "canon": 1,
             "session_id": "e2e-hdr",
@@ -1483,6 +1484,7 @@ async fn e2e_header_forwarding_deny_patterns_and_redaction() {
         .header("x-delta-proxy-key", "fixture-key")
         .header("x-delta-upstream", &err_upstream)
         .header("x-api-key", "e2e-x-api-key-9999")
+        .header("x-my-key", "e2e-opaque-value")
         .json(&json!({
             "canon": 1,
             "session_id": "e2e-hdr-err",
@@ -1497,9 +1499,32 @@ async fn e2e_header_forwarding_deny_patterns_and_redaction() {
     let body = r.text().await.unwrap();
     let log = proxy.log.lock().unwrap().clone();
     for text in [&body, &log] {
-        for secret in ["e2e-x-api-key-9999", "url-pass-e2e99", "query-key-e2e99"] {
+        for secret in [
+            "e2e-x-api-key-9999",
+            "e2e-opaque-value",
+            "url-pass-e2e99",
+            "query-key-e2e99",
+        ] {
             assert!(!text.contains(secret), "leaked {secret:?} in {text}");
         }
     }
     assert!(body.contains("[redacted]"), "{body}");
+
+    // The proxy key and the control headers never go to the upstream.
+    let recorded = seen.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    for h in recorded.iter() {
+        for (name, value) in h {
+            let name = name.as_str();
+            assert!(
+                !name.starts_with("x-delta-") && !name.starts_with("x-proxy-") && name != "cookie",
+                "the upstream got {name}"
+            );
+            assert_ne!(
+                value.as_bytes(),
+                b"fixture-key",
+                "the key went out in {name}"
+            );
+        }
+    }
 }

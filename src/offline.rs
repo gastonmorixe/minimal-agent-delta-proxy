@@ -365,7 +365,10 @@ fn inspect(
 
 #[cfg(test)]
 mod tests {
-    use crate::upstream::{normalize_upstream, tenant_id};
+    use crate::auth::KeyId;
+    use crate::headers::HeaderDenyList;
+    use crate::upstream::{normalize_upstream, resolve_target, tenant_id};
+    use axum::http::{HeaderMap, HeaderValue};
 
     /// The README recipe gives the tenant id of the server.
     #[test]
@@ -383,6 +386,37 @@ mod tests {
                 .unwrap();
             let id = String::from_utf8(out.stdout).unwrap();
             assert_eq!(id.trim_end(), tenant_id(&url, auth.as_bytes()));
+        }
+    }
+
+    /// The same for a client with no known credential: the README recipe with
+    /// the proxy key gives the tenant that `resolve_target` selects.
+    #[test]
+    fn readme_tenant_recipe_with_proxy_key() {
+        let readme = include_str!("../README.md");
+        let id_line = "id=$(printf %s \"$key\" | shasum -a 256 | cut -c1-64)";
+        let line = "printf '%s\\n%s\\nx-delta-proxy-key:%s' \"$url\" \"$auth\" \"$id\" | shasum -a 256 | cut -c1-64";
+        assert!(readme.contains(id_line));
+        assert!(readme.contains(line));
+        let url = normalize_upstream("https://API.openai.com/v1/").unwrap();
+        for auth in ["", "Bearer"] {
+            let out = std::process::Command::new("bash")
+                .args(["-c", &format!("{id_line}\n{line}")])
+                .env("url", &url)
+                .env("auth", auth)
+                .env("key", "proxy-key-1")
+                .output()
+                .unwrap();
+            let id = String::from_utf8(out.stdout).unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert("x-my-key", HeaderValue::from_static("client-a"));
+            if !auth.is_empty() {
+                headers.insert("authorization", HeaderValue::from_static(auth));
+            }
+            let deny = HeaderDenyList::default();
+            let key = KeyId::of(b"proxy-key-1");
+            let target = resolve_target(Some(&url), None, &headers, &deny, &[], &key);
+            assert_eq!(id.trim_end(), target.ok().unwrap().tenant, "{auth:?}");
         }
     }
 }

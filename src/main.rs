@@ -31,9 +31,11 @@
 //!
 //! Sessions and media are scoped by a tenant id:
 //! sha256(resolved upstream URL + "\n" + client Authorization value + optional
-//! sorted "\n<header>:<value>" lines for forwarded auth and org headers). A
-//! different credential, org, or upstream cannot read or extend a session, or
-//! use media, of another tenant.
+//! sorted "\n<header>:<value>" lines for forwarded auth and org headers, and for
+//! `tenant_headers`). With no known credential in the request, the line
+//! "\nx-delta-proxy-key:<sha256 of the proxy key>" comes last. A different
+//! known credential, org, or upstream cannot read or extend a session, or use
+//! media, of another tenant.
 //!
 //! Home dir (see `home.rs`): `DELTA_PROXY_HOME`, default
 //! `$HOME/.minimal-agent/delta-proxy/`. Files are JSONC (comments and
@@ -41,7 +43,8 @@
 //! - `config.jsonc` (0600): `port`, `default_upstream_url`, `upstream_key`,
 //!   `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `cache`,
 //!   `upstream_idle_timeout_secs`, `upstream_total_timeout_secs`,
-//!   `max_response_mb`, `upstream_allow_private_hosts`, `header_deny_patterns`.
+//!   `max_response_mb`, `upstream_allow_private_hosts`, `header_deny_patterns`,
+//!   `tenant_headers`.
 //!   Precedence: env var, then config.jsonc, then default. Unknown field: warning.
 //!   The old field `media_cap_mb` is accepted but has no effect.
 //! - `keys/proxy-keys.jsonc` (0600):
@@ -66,7 +69,7 @@
 //!   `MEDIA_TTL_SECS` (86400), `CACHE_*` (see `config.rs`),
 //!   `UPSTREAM_IDLE_TIMEOUT_SECS` (300), `UPSTREAM_TOTAL_TIMEOUT_SECS` (900),
 //!   `MAX_RESPONSE_MB` (64), `UPSTREAM_ALLOW_PRIVATE_HOSTS` (empty),
-//!   `HEADER_DENY_PATTERNS` (empty).
+//!   `HEADER_DENY_PATTERNS` (empty), `TENANT_HEADERS` (empty).
 //!
 //! Upstream guard: a host on a loopback, private, link-local or other
 //! internal address gets 400 `bad_upstream` (see `upstream::is_blocked_ip`),
@@ -115,7 +118,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 #[cfg(test)]
 use tokio::sync::Mutex;
 
-use crate::auth::match_proxy_key;
+use crate::auth::{match_proxy_key, KeyId, PROXY_KEY_HEADER};
 use crate::cache::{History, Image, Msg, PrefixHash};
 use crate::config::Config;
 #[cfg(test)]
@@ -128,7 +131,6 @@ use crate::upstream::{
     GuardedResolver, Lookup, Target, TargetError, BLOCKED_UPSTREAM,
 };
 
-const PROXY_KEY_HEADER: &str = "x-delta-proxy-key";
 /// The most tool calls in one assistant message. A higher `index` from the
 /// upstream ends the stream (S04).
 const MAX_TOOL_CALLS: usize = 128;
@@ -341,44 +343,47 @@ fn push_secret(out: &mut Vec<String>, s: &str) {
     }
 }
 
-/// Collect candidate secrets from `Authorization`, `PRIMARY_AUTH_HEADERS` and
-/// `GATEWAY_AUTH_HEADERS` for the redaction of upstream errors.
+/// Collect candidate secrets from the headers of a request for the redaction of
+/// upstream errors: `Authorization`, each name that looks like a credential
+/// (`headers::is_credential_name`), and each value marked as sensitive, such as
+/// those of `tenant_headers`.
 fn collect_header_secrets(headers: &HeaderMap) -> Vec<String> {
     let mut out = Vec::new();
-    for val in headers.get_all(axum::http::header::AUTHORIZATION) {
-        if let Ok(raw) = val.to_str() {
-            let trimmed = raw.trim();
-            push_secret(&mut out, trimmed);
-            if let Some((scheme, rest)) = trimmed.split_once(|c: char| c.is_ascii_whitespace()) {
-                let cred = rest.trim();
-                push_secret(&mut out, cred);
-                if scheme.eq_ignore_ascii_case("basic") {
-                    // Some clients send the base64 with no padding.
-                    let cred = cred.trim_end_matches('=');
-                    let decoded = base64::engine::general_purpose::STANDARD_NO_PAD.decode(cred);
-                    if let Some(text) = decoded.ok().and_then(|d| String::from_utf8(d).ok()) {
-                        // The username can be the API key (`<key>:`).
-                        let (user, pass) = text.split_once(':').unwrap_or((&text, ""));
-                        push_secret(&mut out, user);
-                        push_secret(&mut out, pass);
-                    }
-                }
-            }
+    for (name, val) in headers {
+        if !val.is_sensitive() && !headers::is_credential_name(name.as_str()) {
+            continue;
         }
-    }
-    let names = headers::PRIMARY_AUTH_HEADERS.iter();
-    for name in names.chain(headers::GATEWAY_AUTH_HEADERS) {
-        for val in headers.get_all(*name) {
-            if let Ok(raw) = val.to_str() {
-                let trimmed = raw.trim();
-                push_secret(&mut out, trimmed);
-                if let Some((_, rest)) = trimmed.split_once(|c: char| c.is_ascii_whitespace()) {
-                    push_secret(&mut out, rest);
-                }
-            }
+        push_credential(&mut out, &String::from_utf8_lossy(val.as_bytes()));
+        if !val.as_bytes().is_ascii() {
+            // Many HTTP servers read a header value as Latin-1.
+            let latin1: String = val.as_bytes().iter().map(|b| char::from(*b)).collect();
+            push_credential(&mut out, &latin1);
         }
     }
     out
+}
+
+/// Push the header value `raw`, and its parts if it has a scheme
+/// (`Bearer <token>`, `Basic <base64>`).
+fn push_credential(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    push_secret(out, trimmed);
+    let Some((scheme, rest)) = trimmed.split_once(|c: char| c.is_ascii_whitespace()) else {
+        return;
+    };
+    let cred = rest.trim();
+    push_secret(out, cred);
+    if scheme.eq_ignore_ascii_case("basic") {
+        // Some clients send the base64 with no padding.
+        let cred = cred.trim_end_matches('=');
+        let decoded = base64::engine::general_purpose::STANDARD_NO_PAD.decode(cred);
+        if let Some(text) = decoded.ok().and_then(|d| String::from_utf8(d).ok()) {
+            // The username can be the API key (`<key>:`).
+            let (user, pass) = text.split_once(':').unwrap_or((&text, ""));
+            push_secret(out, user);
+            push_secret(out, pass);
+        }
+    }
 }
 
 /// Collect candidate secrets from the upstream URL userinfo and query values.
@@ -616,10 +621,11 @@ async fn upstream_status_error(r: reqwest::Response, mut secrets: Vec<String>) -
 }
 
 /// Middleware: every route behind it needs a single valid `X-Delta-Proxy-Key`.
-/// A failure logs nothing about the presented key.
+/// A failure logs nothing about the presented key. The handlers get the `KeyId`
+/// of the key as an extension.
 async fn require_proxy_key(
     State(app): State<Arc<App>>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let mut keys = req.headers().get_all(PROXY_KEY_HEADER).iter();
@@ -640,16 +646,20 @@ async fn require_proxy_key(
             "missing or invalid X-Delta-Proxy-Key",
         );
     }
+    let id = KeyId::of(presented);
+    req.extensions_mut().insert(id);
     next.run(req).await
 }
 
 /// Resolve the upstream for a request, or a 400 `bad_upstream` / `bad_headers` response.
-fn resolve(app: &App, headers: &HeaderMap) -> Result<Target, Response> {
+fn resolve(app: &App, headers: &HeaderMap, key: &KeyId) -> Result<Target, Response> {
     let mut target = resolve_target(
         app.cfg.upstream_url.as_deref(),
         app.cfg.upstream_key.as_deref(),
         headers,
         &app.cfg.header_deny,
+        &app.cfg.tenant_headers,
+        key,
     )
     .map_err(|e| match e {
         TargetError::BadUpstream(m) => error_response(StatusCode::BAD_REQUEST, "bad_upstream", &m),
@@ -668,8 +678,13 @@ async fn healthz() -> impl IntoResponse {
 }
 
 /// Plain passthrough: forward the body as is and stream the response back.
-async fn passthrough(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
-    let target = match resolve(&app, &headers) {
+async fn passthrough(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    axum::Extension(key): axum::Extension<KeyId>,
+    body: Bytes,
+) -> Response {
+    let target = match resolve(&app, &headers, &key) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -989,6 +1004,7 @@ async fn delta(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     axum::Extension(progress): axum::Extension<Arc<monitor::Progress>>,
+    axum::Extension(key): axum::Extension<KeyId>,
     body: Bytes,
 ) -> Response {
     // A large body would block an async thread (T1).
@@ -1019,7 +1035,7 @@ async fn delta(
         );
     }
 
-    let target = match resolve(&app, &headers) {
+    let target = match resolve(&app, &headers, &key) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -1647,7 +1663,7 @@ mod tests {
     use crate::cache::fake::Fake;
     use crate::store::Fault;
     use crate::store::{Key, Kind};
-    use crate::upstream::tenant_id;
+    use crate::upstream::{tenant_id, tenant_id_with_headers};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1730,6 +1746,7 @@ mod tests {
             // The test upstreams listen on 127.0.0.1, on any port.
             upstream_allow_private_hosts: vec!["127.0.0.1".into()],
             header_deny: headers::HeaderDenyList::default(),
+            tenant_headers: Vec::new(),
         }
     }
 
@@ -1838,11 +1855,14 @@ mod tests {
             .unwrap()
     }
 
-    /// The session or media map key of `id` for a request with no
-    /// Authorization and no X-Delta-Upstream.
+    /// The session or media map key of `id` for a request of `test_client` with
+    /// no credential and no X-Delta-Upstream.
     fn tkey(app: &App, id: &str) -> Key {
         let url = app.cfg.upstream_url.as_deref().unwrap();
-        cache::key(&tenant_id(url, b""), Kind::Session, id.as_bytes())
+        let proxy_key = sha256_hex(TEST_KEY.as_bytes());
+        let extra = [(PROXY_KEY_HEADER, proxy_key.as_bytes())];
+        let tenant = tenant_id_with_headers(url, b"", &extra);
+        cache::key(&tenant, Kind::Session, id.as_bytes())
     }
     async fn spawn_proxy(app: Arc<App>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4532,6 +4552,221 @@ mod tests {
         );
     }
 
+    /// A client: its proxy key, and the name and value of its own header.
+    type TestClient<'a> = (&'a str, &'a str, &'a str);
+
+    /// Client `a` stores the session `id` with one image. Returns what client
+    /// `b` gets when it continues that session, and when it uses that image.
+    async fn reach(base: &str, id: &str, a: TestClient<'_>, b: TestClient<'_>) -> [String; 2] {
+        let send = |(key, name, value): TestClient<'_>, body: &Value| {
+            let req = reqwest::Client::new()
+                .post(format!("{base}/v1/delta/chat/completions"))
+                .header(PROXY_KEY_HEADER, key)
+                .header(name, value)
+                .json(body);
+            async move {
+                let r = req.send().await.unwrap();
+                (r.status(), r.text().await.unwrap())
+            }
+        };
+        let result = |(status, text): (StatusCode, String)| match status {
+            StatusCode::OK => "ok".to_string(),
+            _ => {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                format!(
+                    "{} {}",
+                    status.as_u16(),
+                    v["error"]["code"].as_str().unwrap()
+                )
+            }
+        };
+        let sha = sha256_hex(id.as_bytes());
+        let image = json!([{"role": "user", "content": [{"type": "image_ref", "sha256": sha}]}]);
+        let mut first = delta_body(id, "t1");
+        first["messages"] = image.clone();
+        first["media"] = json!([{
+            "sha256": sha,
+            "media_type": "image/png",
+            "data_b64": base64::engine::general_purpose::STANDARD.encode(id),
+        }]);
+        let (status, text) = send(a, &first).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let done = parse_delta_done(&text).unwrap();
+        let mut resume = delta_body(id, "t2");
+        resume["prefix_hash"] = done["prefix_hash"].clone();
+        resume["prefix_len"] = done["prefix_len"].clone();
+        let mut own = delta_body(&format!("{id}-own"), "t1");
+        own["messages"] = image;
+        [result(send(b, &resume).await), result(send(b, &own).await)]
+    }
+
+    const APART: [&str; 2] = ["409 session_unknown", "422 media_missing"];
+    const TOGETHER: [&str; 2] = ["ok", "ok"];
+
+    /// An app with the proxy keys `key-a` and `key-b`.
+    fn two_key_app(up: &str, tenant_headers: &[&str]) -> Arc<App> {
+        let mut cfg = test_config(format!("{up}/v1/chat/completions"));
+        cfg.proxy_keys = vec![ProxyKey::new("a", "key-a"), ProxyKey::new("b", "key-b")];
+        cfg.tenant_headers = tenant_headers.iter().map(|h| h.to_string()).collect();
+        app_from(cfg)
+    }
+
+    #[tokio::test]
+    async fn test_http_two_proxy_keys_with_no_known_credential_are_two_tenants() {
+        let (up, _) = spawn_header_upstream().await;
+        let base = spawn_proxy(two_key_app(&up, &[])).await;
+        let mut wrong = Vec::new();
+        for (i, (name, a, b)) in [
+            ("x-my-key", "client-a", "client-b"),
+            ("x-my-key", "same", "same"),
+            // These hold no credential.
+            ("x-org-id", "org", "org"),
+            ("x-api-key", "", ""),
+            ("authorization", "", ""),
+            ("authorization", "Bearer", "Bearer"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("s-keys-{i}");
+            let got = reach(&base, &id, ("key-a", name, a), ("key-b", name, b)).await;
+            if got != APART {
+                wrong.push(format!("{name} {a:?} {b:?}: {got:?}"));
+            }
+            // The same client keeps its session.
+            let id = format!("s-keys-same-{i}");
+            let got = reach(&base, &id, ("key-a", name, a), ("key-a", name, a)).await;
+            assert_eq!(got, TOGETHER, "{name}");
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A known limit: with one proxy key, only `tenant_headers` separates two
+    /// clients that differ in a header that the proxy does not know.
+    #[tokio::test]
+    async fn test_http_one_proxy_key_needs_tenant_headers_to_separate() {
+        let (up, _) = spawn_header_upstream().await;
+        let (a, b) = (
+            ("key-a", "x-my-key", "client-a"),
+            ("key-a", "X-My-Key", "client-b"),
+        );
+        let base = spawn_proxy(two_key_app(&up, &[])).await;
+        assert_eq!(reach(&base, "s-one", a, b).await, TOGETHER);
+        let base = spawn_proxy(two_key_app(&up, &["x-my-key"])).await;
+        assert_eq!(reach(&base, "s-one", a, b).await, APART);
+        assert_eq!(reach(&base, "s-two", a, a).await, TOGETHER);
+        // The proxy key still counts: the setting can have a header that holds no
+        // credential.
+        let other_key = ("key-b", "x-my-key", "client-a");
+        assert_eq!(reach(&base, "s-three", a, other_key).await, APART);
+        // `Connection` cannot remove it.
+        let r = reqwest::Client::new()
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .header(PROXY_KEY_HEADER, "key-a")
+            .header("connection", "x-my-key")
+            .json(&delta_body("s-four", "t1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_http_tenant_with_a_known_credential_ignores_the_proxy_key() {
+        let (up, _) = spawn_header_upstream().await;
+        let app = two_key_app(&up, &[]);
+        let url = app.cfg.upstream_url.clone().unwrap();
+        let base = spawn_proxy(app.clone()).await;
+        for (id, name, value, hashed) in [
+            (
+                "s-auth",
+                "authorization",
+                "Bearer A",
+                format!("{url}\nBearer A"),
+            ),
+            (
+                "s-x-api",
+                "x-api-key",
+                "k-1",
+                format!("{url}\n\nx-api-key:k-1"),
+            ),
+        ] {
+            let got = reach(&base, id, ("key-a", name, value), ("key-b", name, value)).await;
+            assert_eq!(got, TOGETHER, "{name}");
+            // The id of 0.2.3 (`Authorization`), byte for byte.
+            let tenant = sha256_hex(hashed.as_bytes());
+            let key = cache::key(&tenant, Kind::Session, id.as_bytes());
+            assert!(app.cache.contains(&key), "{name}");
+        }
+    }
+
+    /// The upstream repeats the value of `x-my-key` in the code and the message
+    /// of an error: as JSON, as SSE with status 401, or as SSE with status 200.
+    #[tokio::test]
+    async fn test_http_unknown_credential_header_is_redacted() {
+        const SECRET: &str = "opaque-client-value";
+        let echo = Router::new().fallback(|headers: HeaderMap| async move {
+            let get = |name: &str| headers[name].to_str().unwrap().to_string();
+            let (key, session) = (get("x-my-key"), get("x-opencode-session"));
+            let message = format!("bad {key} in {session}");
+            let error = json!({"error": {"code": format!("bad_{key}"), "type": "auth_failed",
+                "message": message}});
+            match get("x-mode").as_str() {
+                "json" => json_response(StatusCode::UNAUTHORIZED, error),
+                mode => Response::builder()
+                    .status(if mode == "sse-401" { 401 } else { 200 })
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from(format!("data: {error}\n\n")))
+                    .unwrap(),
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, echo).await.unwrap();
+        });
+        let base = spawn_proxy(make_app(format!("http://{addr}/v1/chat/completions"))).await;
+        let send = |path: &str, mode: &str| {
+            let req = test_client()
+                .post(format!("{base}{path}"))
+                .header("x-my-key", SECRET)
+                .header("x-opencode-session", "session-abcdefgh")
+                .header("x-mode", mode)
+                .json(&delta_body("s-unknown", "t1"));
+            async move { req.send().await.unwrap() }
+        };
+        let delta = "/v1/delta/chat/completions";
+        let mut wrong = Vec::new();
+        for path in ["/v1/chat/completions", delta] {
+            let r = send(path, "json").await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{path}");
+            let error = r.json::<Value>().await.unwrap()["error"].clone();
+            if error["code"] != "upstream_error"
+                || error["message"] != "bad [redacted] in session-abcdefgh"
+            {
+                wrong.push(format!("{path} json: {error}"));
+            }
+            let r = send(path, "sse-401").await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{path}");
+            let text = r.text().await.unwrap();
+            if text.contains(SECRET) {
+                wrong.push(format!("{path} sse-401: {text}"));
+            }
+        }
+        let r = send(delta, "sse-200").await;
+        let text = read_all(r).await.expect_err("the stream must fail");
+        let want = json!({"code": "upstream_error", "message": "upstream stream failed",
+            "type": "auth_failed", "provider_type": "auth_failed"});
+        if sse_error(&text) != want {
+            wrong.push(format!("{delta} sse-200: {text}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // A known limit: the plain route does not change a reply with status
+        // 200, also not for `Authorization`.
+        let text = send("/v1/chat/completions", "sse-200").await.text().await;
+        assert!(text.unwrap().contains(SECRET));
+    }
+
     #[tokio::test]
     async fn test_http_connection_cannot_strip_auth_or_tenant_headers() {
         let (up, seen) = spawn_header_upstream().await;
@@ -4715,6 +4950,44 @@ mod tests {
                 assert_eq!(msg, "bad [redacted] end", "{name}: {value}");
             }
         }
+    }
+
+    #[test]
+    fn test_redacts_unknown_credential_headers_but_not_normal_headers() {
+        let value = "Caf\u{e9}-12345678";
+        let latin1: String = value.bytes().map(char::from).collect();
+        for (name, value, leak, hidden) in [
+            ("x-my-key", "key-12345678", "key-12345678", true),
+            ("x-my-token", "Bearer key-12345678", "key-12345678", true),
+            (
+                "x-up-auth",
+                "Basic dTprZXktMTIzNDU2Nzg=",
+                "key-12345678",
+                true,
+            ),
+            // An upstream can read the bytes as UTF-8 or as Latin-1.
+            ("x-my-secret", value, value, true),
+            ("x-my-secret", value, latin1.as_str(), true),
+            // Shorter than 8 bytes.
+            ("x-my-key", "key-123", "key-123", false),
+            ("x-opencode-session", "ses-12345678", "ses-12345678", false),
+            ("user-agent", "agent-12345678", "agent-12345678", false),
+            ("x-title", "title-12345678", "title-12345678", false),
+            ("anthropic-version", "2023-06-01", "2023-06-01", false),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(name, HeaderValue::from_bytes(value.as_bytes()).unwrap());
+            let want = if hidden { "[redacted]" } else { leak };
+            let msg = redacted("http://h/v1", h, leak);
+            assert_eq!(msg, format!("bad {want} end"), "{name}: {value}");
+        }
+        // A header of `tenant_headers` is marked, whatever its name is.
+        let mut h = HeaderMap::new();
+        let mut v = HeaderValue::from_static("user-12345678");
+        v.set_sensitive(true);
+        h.insert("x-user", v);
+        let msg = redacted("http://h/v1", h, "user-12345678");
+        assert_eq!(msg, "bad [redacted] end");
     }
 
     /// The largest set of headers that the proxy permits passes the header
