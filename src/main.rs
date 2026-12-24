@@ -15,19 +15,25 @@
 //!
 //! Request headers:
 //! - `X-Delta-Proxy-Key: <key>`: required on every route except
-//!   `GET /healthz`. A missing or wrong key gets 401 `unauthorized`. The
-//!   proxy compares the sha256 of the keys, in constant time.
+//!   `GET /healthz`. A missing, duplicate, or wrong key gets 401 `unauthorized`.
+//!   The proxy compares the sha256 of the keys, in constant time.
 //! - `X-Delta-Upstream: <url>`: the upstream for this request. A base URL
 //!   (`https://api.openai.com/v1`) gets `/chat/completions` appended. A full
 //!   URL that ends in `/chat/completions` is used as is. Only `http` and
-//!   `https`. Absent: the default upstream. No default: 400 `bad_upstream`.
-//! - `Authorization`: forwarded upstream unchanged. `X-Delta-*` headers are
-//!   never forwarded.
+//!   `https`. Absent: the default upstream. Duplicate or invalid: 400 `bad_upstream`.
+//! - Client headers (including `User-Agent`, provider identity/session/org
+//!   headers, and alternative auth headers) are forwarded through a 3-layer
+//!   deny list (immutable safety + dynamic `Connection`, built-in privacy/topology,
+//!   and optional user regexes in `header_deny_patterns`). Proxy-managed headers
+//!   (`Authorization`, `Content-Type: application/json`, `Accept-Encoding: identity`)
+//!   are applied after filtering. `X-Delta-*` and `X-Proxy-*` headers are never
+//!   forwarded. Header validation errors return 400 `bad_headers`.
 //!
 //! Sessions and media are scoped by a tenant id:
-//! sha256(resolved upstream URL + "\n" + client Authorization value). A
-//! different credential or upstream cannot read or extend a session, or use
-//! media, of another tenant.
+//! sha256(resolved upstream URL + "\n" + client Authorization value + optional
+//! sorted "\n<header>:<value>" lines for forwarded auth and org headers). A
+//! different credential, org, or upstream cannot read or extend a session, or
+//! use media, of another tenant.
 //!
 //! Home dir (see `home.rs`): `DELTA_PROXY_HOME`, default
 //! `$HOME/.minimal-agent/delta-proxy/`. Files are JSONC (comments and
@@ -35,7 +41,7 @@
 //! - `config.jsonc` (0600): `port`, `default_upstream_url`, `upstream_key`,
 //!   `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `cache`,
 //!   `upstream_idle_timeout_secs`, `upstream_total_timeout_secs`,
-//!   `max_response_mb`, `upstream_allow_private_hosts`.
+//!   `max_response_mb`, `upstream_allow_private_hosts`, `header_deny_patterns`.
 //!   Precedence: env var, then config.jsonc, then default. Unknown field: warning.
 //!   The old field `media_cap_mb` is accepted but has no effect.
 //! - `keys/proxy-keys.jsonc` (0600):
@@ -54,11 +60,13 @@
 //! - `UPSTREAM_URL`: default upstream when `X-Delta-Upstream` is absent
 //!   (no built-in default).
 //! - `UPSTREAM_KEY`: upstream bearer key, used only when the client sends no
-//!   `Authorization` and no `X-Delta-Upstream`.
+//!   `Authorization`, no primary auth header, no gateway header
+//!   (`headers::GATEWAY_PREFIXES`), and no `X-Delta-Upstream`.
 //! - `PORT` (8787), `MAX_BODY_MB` (90), `SESSION_TTL_SECS` (86400),
 //!   `MEDIA_TTL_SECS` (86400), `CACHE_*` (see `config.rs`),
 //!   `UPSTREAM_IDLE_TIMEOUT_SECS` (300), `UPSTREAM_TOTAL_TIMEOUT_SECS` (900),
-//!   `MAX_RESPONSE_MB` (64), `UPSTREAM_ALLOW_PRIVATE_HOSTS` (empty).
+//!   `MAX_RESPONSE_MB` (64), `UPSTREAM_ALLOW_PRIVATE_HOSTS` (empty),
+//!   `HEADER_DENY_PATTERNS` (empty).
 //!
 //! Upstream guard: a host on a loopback, private, link-local or other
 //! internal address gets 400 `bad_upstream` (see `upstream::is_blocked_ip`),
@@ -71,6 +79,7 @@ mod cache;
 mod config;
 mod dashboard;
 mod files;
+mod headers;
 mod home;
 mod jsonc;
 mod monitor;
@@ -95,10 +104,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-#[cfg(test)]
 use base64::Engine;
 use bytes::Bytes;
 use futures_util::StreamExt;
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::future::{Future, IntoFuture};
@@ -116,7 +125,7 @@ use crate::config::{
 };
 use crate::upstream::{
     check_upstream_host, is_blocked_error, is_private_allowed, resolve_target, system_lookup,
-    GuardedResolver, Lookup, Target, BLOCKED_UPSTREAM,
+    GuardedResolver, Lookup, Target, TargetError, BLOCKED_UPSTREAM,
 };
 
 const PROXY_KEY_HEADER: &str = "x-delta-proxy-key";
@@ -290,6 +299,7 @@ const PROXY_ERROR_CODES: &[&str] = &[
     "media_missing",
     "unauthorized",
     "bad_upstream",
+    "bad_headers",
     "bad_envelope",
 ];
 
@@ -322,46 +332,252 @@ fn truncate_utf8(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-/// Replace each copy of `secret` in `text`. A short secret is not searched.
-fn redact(text: &str, secret: Option<&str>) -> String {
-    match secret {
-        Some(k) if k.len() >= 8 => text.replace(k, "[redacted]"),
-        _ => text.to_string(),
+const MIN_REDACT_LEN: usize = 8;
+
+fn push_secret(out: &mut Vec<String>, s: &str) {
+    let trimmed = s.trim();
+    if trimmed.len() >= MIN_REDACT_LEN {
+        out.push(trimmed.to_string());
     }
 }
 
-/// The client credential of a target, for log redaction.
-fn bearer_secret(headers: &HeaderMap) -> Option<String> {
-    let v = headers.get("authorization")?.to_str().ok()?;
-    let v = v.strip_prefix("Bearer ").unwrap_or(v).trim();
-    Some(v.to_string())
+/// Collect candidate secrets from `Authorization`, `PRIMARY_AUTH_HEADERS` and
+/// `GATEWAY_AUTH_HEADERS` for the redaction of upstream errors.
+fn collect_header_secrets(headers: &HeaderMap) -> Vec<String> {
+    let mut out = Vec::new();
+    for val in headers.get_all(axum::http::header::AUTHORIZATION) {
+        if let Ok(raw) = val.to_str() {
+            let trimmed = raw.trim();
+            push_secret(&mut out, trimmed);
+            if let Some((scheme, rest)) = trimmed.split_once(|c: char| c.is_ascii_whitespace()) {
+                let cred = rest.trim();
+                push_secret(&mut out, cred);
+                if scheme.eq_ignore_ascii_case("basic") {
+                    // Some clients send the base64 with no padding.
+                    let cred = cred.trim_end_matches('=');
+                    let decoded = base64::engine::general_purpose::STANDARD_NO_PAD.decode(cred);
+                    if let Some(text) = decoded.ok().and_then(|d| String::from_utf8(d).ok()) {
+                        // The username can be the API key (`<key>:`).
+                        let (user, pass) = text.split_once(':').unwrap_or((&text, ""));
+                        push_secret(&mut out, user);
+                        push_secret(&mut out, pass);
+                    }
+                }
+            }
+        }
+    }
+    let names = headers::PRIMARY_AUTH_HEADERS.iter();
+    for name in names.chain(headers::GATEWAY_AUTH_HEADERS) {
+        for val in headers.get_all(*name) {
+            if let Ok(raw) = val.to_str() {
+                let trimmed = raw.trim();
+                push_secret(&mut out, trimmed);
+                if let Some((_, rest)) = trimmed.split_once(|c: char| c.is_ascii_whitespace()) {
+                    push_secret(&mut out, rest);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collect candidate secrets from the upstream URL userinfo and query values.
+/// `Url` gives the userinfo percent-encoded. reqwest decodes it and sends it as
+/// `Authorization: Basic` (`extract_authority` in its `request.rs`), so an
+/// upstream can echo the raw form, the decoded form, or the base64 token.
+fn extend_url_secrets(out: &mut Vec<String>, url: &reqwest::Url) {
+    let (user, pass) = (url.username(), url.password());
+    if !user.is_empty() || pass.is_some() {
+        push_secret(out, user);
+        push_secret(out, pass.unwrap_or(""));
+        let decode = |s: &str| Some(percent_decode_str(s).decode_utf8().ok()?.into_owned());
+        // As in reqwest: a username that is not UTF-8 sends no header, and a
+        // password that is not UTF-8 is left out.
+        if let Some(user) = decode(user) {
+            let pass = pass.and_then(decode).unwrap_or_default();
+            let token = format!("{user}:{pass}");
+            push_secret(out, &user);
+            push_secret(out, &pass);
+            push_secret(
+                out,
+                &base64::engine::general_purpose::STANDARD.encode(token),
+            );
+        }
+    }
+    if let Some(q) = url.query() {
+        push_secret(out, q);
+        for seg in q.split('&') {
+            if let Some((_, raw_val)) = seg.split_once('=') {
+                push_secret(out, raw_val);
+            }
+        }
+        for (_, decoded_val) in url.query_pairs() {
+            push_secret(out, &decoded_val);
+        }
+    }
+}
+
+/// Collect candidate secrets from forwarded headers and the resolved target URL
+/// before `reqwest` sends the request (since `reqwest` strips URL userinfo from
+/// `Response::url()`).
+fn collect_target_secrets(target: &Target) -> Vec<String> {
+    let mut secrets = collect_header_secrets(&target.headers);
+    if let Ok(url) = reqwest::Url::parse(&target.url) {
+        extend_url_secrets(&mut secrets, &url);
+    }
+    secrets
+}
+
+/// Replace all secrets in `text`, longest first, skipping values shorter than `MIN_REDACT_LEN`.
+fn redact_all(text: &str, secrets: &[String]) -> String {
+    if secrets.is_empty() {
+        return text.to_string();
+    }
+    let mut candidates: Vec<&str> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|s| s.len() >= MIN_REDACT_LEN)
+        .collect();
+    candidates.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    candidates.dedup();
+    let mut out = text.to_string();
+    for secret in candidates {
+        out = out.replace(secret, "[redacted]");
+    }
+    out
+}
+
+/// True when `s` has the form of an error code: a short word.
+fn is_code_word(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+/// Public codes that pass even when a secret has a part of the same text, for
+/// example the query `x_api_key=...` of the upstream URL. They are fixed words,
+/// so they show nothing about the secret.
+const KNOWN_ERROR_CODES: &[&str] = &[
+    "billing_error",
+    "context_length_exceeded",
+    "insufficient_quota",
+    "invalid_api_key",
+    "rate_limit_exceeded",
+];
+/// The most digits in a provider code. Vendor codes such as `336003` have 6.
+const MAX_CODE_DIGITS: usize = 6;
+
+/// True when the parts of `s` between `_`, `-` and `.` are letters, then
+/// digits, with at most `MAX_CODE_DIGITS` digits in all. A part of a random key
+/// has digits between its letters.
+fn has_code_shape(s: &str) -> bool {
+    let digits = s.bytes().filter(u8::is_ascii_digit).count();
+    let letters_first = |part: &str| {
+        part.trim_end_matches(|c: char| c.is_ascii_digit())
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic())
+    };
+    digits <= MAX_CODE_DIGITS && s.split(['_', '-', '.']).all(letters_first)
+}
+
+/// True when `s` and a secret have `MIN_REDACT_LEN` bytes in a row in common,
+/// in any case. So `s` holds a secret or a part of one.
+fn holds_secret_part(s: &str, secrets: &[String]) -> bool {
+    let s = s.to_ascii_lowercase();
+    secrets.iter().any(|secret| {
+        let secret = secret.to_ascii_lowercase();
+        let mut parts = secret.as_bytes().windows(MIN_REDACT_LEN);
+        parts.any(|part| s.as_bytes().windows(MIN_REDACT_LEN).any(|w| w == part))
+    })
+}
+
+/// True when the client can get the provider word `s`: it is not a proxy code,
+/// it looks like an error code, and it holds no part of a secret.
+fn may_relay(s: &str, secrets: &[String]) -> bool {
+    !PROXY_ERROR_CODES.contains(&s)
+        && (KNOWN_ERROR_CODES.contains(&s) || has_code_shape(s) && !holds_secret_part(s, secrets))
 }
 
 /// The code and message of a provider JSON error body
 /// (`{"error": {"code" | "type", "message"}}`). A code is kept only when it
-/// is a short word that is not a proxy code. Else: `upstream_error` and
-/// `upstream returned <status>`.
-fn provider_error(body: &[u8], status: u16, secret: Option<&str>) -> (String, String) {
+/// is a short word that `may_relay` permits. Else:
+/// `upstream_error` and `upstream returned <status>`.
+fn provider_error(body: &[u8], status: u16, secrets: &[String]) -> (String, String) {
     let v: Option<Value> = serde_json::from_slice(body).ok();
     let err = v.as_ref().and_then(|v| v.get("error"));
     let word = |k: &str| err.and_then(|e| e.get(k)).and_then(Value::as_str);
     let code = [word("code"), word("type")]
         .into_iter()
         .flatten()
-        .find(|c| {
-            (1..=64).contains(&c.len())
-                && c.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-        })
-        .filter(|c| !PROXY_ERROR_CODES.contains(c))
+        .find(|c| is_code_word(c))
+        .filter(|c| may_relay(c, secrets))
         .unwrap_or("upstream_error");
     let message = match word("message") {
-        Some(m) => redact(truncate_utf8(m, MAX_ERROR_MESSAGE_BYTES), secret),
+        Some(m) => {
+            let clean = redact_all(m, secrets);
+            truncate_utf8(&clean, MAX_ERROR_MESSAGE_BYTES).to_string()
+        }
         None => format!("upstream returned {status}"),
     };
-    // A redaction can make the text longer than the cap.
-    let message = truncate_utf8(&message, MAX_ERROR_MESSAGE_BYTES).to_string();
     (code.to_string(), message)
+}
+
+/// The error word for an HTTP error status that a provider sends as its code
+/// in a 200 stream, as OpenRouter does. The words are the error types of the
+/// Anthropic API (https://platform.claude.com/docs/en/api/errors), which the
+/// client classifies.
+fn status_word(status: u16) -> Option<&'static str> {
+    Some(match status {
+        400 => "invalid_request_error",
+        401 => "authentication_error",
+        402 => "billing_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        413 => "request_too_large",
+        429 => "rate_limit_error",
+        500..=599 => "api_error",
+        _ => return None,
+    })
+}
+
+/// The fields that an SSE error event gets from the `error` value of the
+/// provider. Each one is absent when the provider sent no usable value.
+///
+/// - `provider_code`: the code, a short word or a whole number.
+/// - `provider_type`: the type, a short word.
+/// - `type`: one word to classify the error by. The code, or the word for its
+///   HTTP status, or else the type. A client that knows only `code` and `type`
+///   finds the class here, because `code` stays `upstream_error`.
+fn provider_fields(error: &Value, secrets: &[String]) -> serde_json::Map<String, Value> {
+    let safe = |s: &str| is_code_word(s) && may_relay(s, secrets);
+    let code = error.get("code").and_then(|c| {
+        let text = match c {
+            Value::String(s) => s.clone(),
+            Value::Number(n) if n.is_u64() => n.to_string(),
+            _ => return None,
+        };
+        safe(&text).then_some((c, text))
+    });
+    let kind = error.get("type").and_then(Value::as_str);
+    let kind = kind.filter(|t| safe(t));
+    let word = match &code {
+        Some((_, text)) if text.bytes().all(|b| b.is_ascii_digit()) => {
+            text.parse().ok().and_then(status_word)
+        }
+        Some((_, text)) => Some(text.as_str()),
+        None => None,
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(word) = word.or(kind) {
+        out.insert("type".into(), json!(word));
+    }
+    if let Some((raw, _)) = &code {
+        out.insert("provider_code".into(), (*raw).clone());
+    }
+    if let Some(kind) = kind {
+        out.insert("provider_type".into(), json!(kind));
+    }
+    out
 }
 
 /// Map a non-2xx upstream reply to a bounded JSON error (S07). A 4xx or 5xx
@@ -369,7 +585,7 @@ fn provider_error(body: &[u8], status: u16, secret: Option<&str>) -> (String, St
 /// error by them (rate limit, billing, auth, context length). Any other
 /// status (a redirect) gets 502. The proxy reads at most
 /// `MAX_ERROR_BODY_BYTES` of the body, in at most `ERROR_BODY_READ_TIME`.
-async fn upstream_status_error(r: reqwest::Response, secret: Option<&str>) -> Response {
+async fn upstream_status_error(r: reqwest::Response, mut secrets: Vec<String>) -> Response {
     let upstream = r.status();
     let status = if upstream.is_client_error() || upstream.is_server_error() {
         upstream
@@ -377,12 +593,10 @@ async fn upstream_status_error(r: reqwest::Response, secret: Option<&str>) -> Re
         StatusCode::BAD_GATEWAY
     };
     let retry_after = r.headers().get("retry-after").cloned();
-    let query = r.url().query().map(str::to_string);
+    extend_url_secrets(&mut secrets, r.url());
     let body = read_capped(r, MAX_ERROR_BODY_BYTES, ERROR_BODY_READ_TIME).await;
     let n = upstream.as_u16();
-    let (code, message) = provider_error(&body, n, secret);
-    // The provider can repeat its URL, and the query can hold a key.
-    let message = redact(&message, query.as_deref());
+    let (code, message) = provider_error(&body, n, &secrets);
     log(&format!("upstream returned {n}"));
     let mut resp = json_response(
         status,
@@ -401,18 +615,24 @@ async fn upstream_status_error(r: reqwest::Response, secret: Option<&str>) -> Re
     resp
 }
 
-/// Middleware: every route behind it needs a valid `X-Delta-Proxy-Key`.
+/// Middleware: every route behind it needs a single valid `X-Delta-Proxy-Key`.
 /// A failure logs nothing about the presented key.
 async fn require_proxy_key(
     State(app): State<Arc<App>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let presented = req
-        .headers()
-        .get(PROXY_KEY_HEADER)
-        .map(|v| v.as_bytes())
-        .unwrap_or(b"");
+    let mut keys = req.headers().get_all(PROXY_KEY_HEADER).iter();
+    let presented = match (keys.next(), keys.next()) {
+        (Some(v), None) => v.as_bytes(),
+        _ => {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "missing or invalid X-Delta-Proxy-Key",
+            );
+        }
+    };
     if match_proxy_key(&app.cfg.proxy_keys, presented).is_none() {
         return error_response(
             StatusCode::UNAUTHORIZED,
@@ -423,14 +643,18 @@ async fn require_proxy_key(
     next.run(req).await
 }
 
-/// Resolve the upstream for a request, or a 400 `bad_upstream` response.
+/// Resolve the upstream for a request, or a 400 `bad_upstream` / `bad_headers` response.
 fn resolve(app: &App, headers: &HeaderMap) -> Result<Target, Response> {
     let mut target = resolve_target(
         app.cfg.upstream_url.as_deref(),
         app.cfg.upstream_key.as_deref(),
         headers,
+        &app.cfg.header_deny,
     )
-    .map_err(|e| error_response(StatusCode::BAD_REQUEST, "bad_upstream", &e))?;
+    .map_err(|e| match e {
+        TargetError::BadUpstream(m) => error_response(StatusCode::BAD_REQUEST, "bad_upstream", &m),
+        TargetError::BadHeaders(m) => error_response(StatusCode::BAD_REQUEST, "bad_headers", &m),
+    })?;
     let allowed = &app.cfg.upstream_allow_private_hosts;
     target.private_allowed = is_private_allowed(&target.url, allowed);
     // An IP literal host skips the DNS resolver, so check it here (S03).
@@ -449,7 +673,7 @@ async fn passthrough(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
         Ok(t) => t,
         Err(r) => return r,
     };
-    let secret = bearer_secret(&target.headers);
+    let secrets = collect_target_secrets(&target);
     let res = app
         .client_for(&target)
         .post(&target.url)
@@ -459,7 +683,7 @@ async fn passthrough(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
         .await;
     match res {
         Ok(r) if r.status().is_success() => stream_response(r),
-        Ok(r) => upstream_status_error(r, secret.as_deref()).await,
+        Ok(r) => upstream_status_error(r, secrets).await,
         Err(e) => upstream_send_error(e),
     }
 }
@@ -695,43 +919,70 @@ fn append_str(slot: &mut Value, part: &str) {
     }
 }
 
-/// Apply one SSE line. Err: the log text for a reply that breaks a cap or
-/// holds an error event.
+/// The value of an SSE `data:` line.
+fn sse_data(line: &str) -> Option<&str> {
+    Some(line.trim().strip_prefix("data:")?.trim())
+}
+
+/// True when `data` is the start of a JSON value with no end.
+fn is_cut_json(data: &str) -> bool {
+    let read = serde_json::from_str::<serde::de::IgnoredAny>(data);
+    !data.is_empty() && read.is_err_and(|e| e.is_eof())
+}
+
+/// Apply one SSE line. Ok(false): its data is not JSON, so it can be a part of
+/// an event with more `data:` lines. Err: the fault of a reply that breaks a cap
+/// or holds an error event.
 fn apply_sse_line(
     line: &str,
     usage: &mut Option<Value>,
     acc: &mut AssistantAccumulator,
-) -> Result<(), &'static str> {
-    if let Some(data) = line.trim().strip_prefix("data:") {
-        let data = data.trim();
-        if data == "[DONE]" {
-            acc.complete = true;
-            return Ok(());
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(data) {
-            // Some providers send `"error": null` on normal chunks.
-            if v.get("error").is_some_and(|e| !e.is_null()) {
-                return Err("the provider sent an error event");
-            }
-            if let Some(u) = v.get("usage") {
-                if !u.is_null() {
-                    *usage = Some(u.clone());
-                }
-            }
-            if let Some(choice) = v.get("choices").and_then(|c| c.get(0)) {
-                if let Some(delta) = choice.get("delta") {
-                    acc.apply_delta(delta)?;
-                }
-                if choice
-                    .get("finish_reason")
-                    .is_some_and(|f| !f.is_null() && f != "")
-                {
-                    acc.complete = true;
-                }
-            }
+) -> Result<bool, StreamFault> {
+    match sse_data(line) {
+        Some(data) => apply_sse_data(data, usage, acc),
+        None => Ok(true),
+    }
+}
+
+/// `apply_sse_line` for the data of a line, or of an event with its lines joined.
+fn apply_sse_data(
+    data: &str,
+    usage: &mut Option<Value>,
+    acc: &mut AssistantAccumulator,
+) -> Result<bool, StreamFault> {
+    if data.is_empty() {
+        return Ok(true);
+    }
+    if data == "[DONE]" {
+        acc.complete = true;
+        return Ok(true);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(data) else {
+        return Ok(false);
+    };
+    // Some providers send `"error": null` on normal chunks.
+    if let Some(error) = v.get("error").filter(|e| !e.is_null()) {
+        let why = "the provider sent an error event";
+        return Err(("upstream_error", why, Some(error.clone())));
+    }
+    if let Some(u) = v.get("usage") {
+        if !u.is_null() {
+            *usage = Some(u.clone());
         }
     }
-    Ok(())
+    if let Some(choice) = v.get("choices").and_then(|c| c.get(0)) {
+        if let Some(delta) = choice.get("delta") {
+            acc.apply_delta(delta)
+                .map_err(|why| ("upstream_error", why, None))?;
+        }
+        if choice
+            .get("finish_reason")
+            .is_some_and(|f| !f.is_null() && f != "")
+        {
+            acc.complete = true;
+        }
+    }
+    Ok(true)
 }
 
 async fn delta(
@@ -810,7 +1061,7 @@ async fn delta(
         log("WARNING: a session is above 75 % of max_body_mb");
     }
 
-    let secret = bearer_secret(&target.headers);
+    let secrets = collect_target_secrets(&target);
     let res = app
         .client_for(&target)
         .post(&target.url)
@@ -824,7 +1075,7 @@ async fn delta(
     };
     if !r.status().is_success() {
         drop(turn);
-        return upstream_status_error(r, secret.as_deref()).await;
+        return upstream_status_error(r, secrets).await;
     }
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
@@ -846,19 +1097,23 @@ async fn delta(
                     total = total.saturating_add(bytes.len());
                     // Check the caps before the bytes go to the client (S04, S10).
                     match total > app.cfg.max_response_bytes {
-                        true => Err(("upstream_too_large", "the reply is over the size cap")),
+                        true => {
+                            let why = "the reply is over the size cap";
+                            Err(("upstream_too_large", why, None))
+                        }
                         false => sse.feed(&bytes),
                     }
                 }
-                Some(Err(e)) if e.is_timeout() => Err(("upstream_timeout", "no more bytes")),
-                Some(Err(_)) => Err(("upstream_error", "the connection failed")),
+                Some(Err(e)) if e.is_timeout() => Err(("upstream_timeout", "no more bytes", None)),
+                Some(Err(_)) => Err(("upstream_error", "the connection failed", None)),
             };
-            if let Err((code, why)) = read {
+            if let Err((code, why, error)) = &read {
                 log(&format!("upstream stream {code}: {why}"));
                 if !sse.acc.complete {
                     progress.fail();
                     drop(turn);
-                    return fail_stream(&tx, newlines, code).await;
+                    let fields = error.as_ref().map(|e| provider_fields(e, &secrets));
+                    return fail_stream(&tx, newlines, code, fields.unwrap_or_default()).await;
                 }
             }
             // After a complete reply a fault only ends the stream (P3).
@@ -906,11 +1161,15 @@ async fn delta(
         .unwrap()
 }
 
-/// Why a stream failed: the fixed error code for the client, and the log text.
-type StreamFault = (&'static str, &'static str);
+/// Why a stream failed: the fixed error code for the client, the log text, and
+/// the `error` value of a provider error event. That value can hold a secret:
+/// only `provider_fields` may read it for the client, and the log never has it.
+type StreamFault = (&'static str, &'static str, Option<Value>);
 
-/// Reads the SSE lines of a reply. After the reply is complete it holds back
-/// each event until its end, so that an error event is not forwarded (P3).
+/// Reads the SSE lines of a reply. It holds back an incomplete line, and a
+/// `data:` line with cut JSON until the end of its event, because these can be
+/// an error event with a secret. After the reply is complete it holds back each
+/// event until its end, so that an error event is not forwarded (P3).
 #[derive(Default)]
 struct SseReader {
     buf: Vec<u8>,
@@ -919,24 +1178,35 @@ struct SseReader {
     /// The start of the current line and of the current event in `buf`.
     line: usize,
     event: usize,
+    /// The start of the first line of the current event with cut JSON. The next
+    /// `data:` lines of the event can complete it.
+    part: Option<usize>,
     usage: Option<Value>,
     acc: AssistantAccumulator,
 }
 impl SseReader {
-    /// Err: a line is over `MAX_SSE_LINE_BYTES`, or `apply_sse_line` failed.
+    /// Err: a line, or an event from `part` on, is over `MAX_SSE_LINE_BYTES`, or
+    /// `apply_sse_line` failed.
     fn feed(&mut self, bytes: &[u8]) -> Result<(), StreamFault> {
-        const LONG_LINE: StreamFault = ("upstream_too_large", "an SSE line is over the size cap");
+        const LONG_LINE: StreamFault = (
+            "upstream_too_large",
+            "an SSE line or event is over the size cap",
+            None,
+        );
         // Only the new bytes can hold the end of the line.
         let mut from = self.buf.len();
         self.buf.extend_from_slice(bytes);
         while let Some(n) = self.buf[from..].iter().position(|b| *b == b'\n') {
             let end = from + n;
-            if end - self.line > MAX_SSE_LINE_BYTES {
+            if end - self.part.unwrap_or(self.line) > MAX_SSE_LINE_BYTES {
                 return Err(LONG_LINE);
             }
             let open = !self.acc.complete;
             self.apply(end)?;
             let blank = self.buf[self.line..end].trim_ascii().is_empty();
+            if blank {
+                self.end_event(end)?;
+            }
             from = end + 1;
             self.line = from;
             // The line that completes the reply is good: never hold it back.
@@ -944,31 +1214,64 @@ impl SseReader {
                 self.event = from;
             }
         }
-        match self.buf.len() - self.line > MAX_SSE_LINE_BYTES {
+        match self.buf.len() - self.part.unwrap_or(self.line) > MAX_SSE_LINE_BYTES {
             true => Err(LONG_LINE),
             false => Ok(()),
         }
     }
+    /// Apply the current line, which ends at `end`. After a line that sets
+    /// `part`, `end_event` applies the lines. Only cut JSON sets it: more lines
+    /// cannot make JSON of any other data, and with no blank line between the
+    /// events the text after it would wait for the end of the body.
     fn apply(&mut self, end: usize) -> Result<(), StreamFault> {
-        let line = String::from_utf8_lossy(&self.buf[self.line..end]);
-        apply_sse_line(&line, &mut self.usage, &mut self.acc).map_err(|why| ("upstream_error", why))
+        if self.part.is_none() {
+            let line = String::from_utf8_lossy(&self.buf[self.line..end]);
+            let known = apply_sse_line(&line, &mut self.usage, &mut self.acc)?;
+            if !known && sse_data(&line).is_some_and(is_cut_json) {
+                self.part = Some(self.line);
+            }
+        }
+        Ok(())
+    }
+    /// The end of an event: join its `data:` lines from `part` on, as an SSE
+    /// client does. If that is not JSON, apply each line alone. A line that is
+    /// cut JSON is a fault: the client cannot use it, and it can hold a secret.
+    fn end_event(&mut self, end: usize) -> Result<(), StreamFault> {
+        let Some(start) = self.part.take() else {
+            return Ok(());
+        };
+        let text = String::from_utf8_lossy(&self.buf[start..end]);
+        let parts: Vec<&str> = text.lines().filter_map(sse_data).collect();
+        let (usage, acc) = (&mut self.usage, &mut self.acc);
+        if parts.len() > 1 && apply_sse_data(&parts.join("\n"), usage, acc)? {
+            return Ok(());
+        }
+        for data in parts {
+            if !apply_sse_data(data, usage, acc)? && is_cut_json(data) {
+                return Err(("upstream_error", "an SSE event has cut JSON", None));
+            }
+        }
+        Ok(())
     }
     /// The end of the upstream body. The last line can have no newline.
     fn end(&mut self) -> Result<(), StreamFault> {
         self.apply(self.buf.len())?;
+        self.end_event(self.buf.len())?;
         match self.acc.complete {
             true => Ok(()),
             false => Err((
                 "upstream_error",
                 "the reply ended with no [DONE] and no finish_reason",
+                None,
             )),
         }
     }
     /// The bytes to forward now.
     fn take(&mut self, all: bool) -> Bytes {
-        let end = match self.acc.complete && !all {
-            true => self.event.max(self.sent),
-            false => self.buf.len(),
+        let end = match (all, self.acc.complete) {
+            (true, _) => self.buf.len(),
+            (false, true) => self.event.max(self.sent),
+            (false, false) => self.part.unwrap_or(self.line),
         };
         let out = Bytes::copy_from_slice(&self.buf[self.sent..end]);
         self.sent = end;
@@ -977,6 +1280,8 @@ impl SseReader {
         self.sent -= done;
         self.line -= done;
         self.event = self.event.saturating_sub(done);
+        // `part` is never before `sent`: its lines are held back.
+        self.part = self.part.map(|part| part - done);
         out
     }
 }
@@ -1005,14 +1310,19 @@ fn sse_event(trailing_newlines: u8, data: &str) -> String {
     format!("{sep}data: {data}\n\n")
 }
 
-/// End a delta stream on failure: one SSE error event with a fixed code,
-/// then a stream error, so the client sees the failure and no `delta.done`.
+/// End a delta stream on failure: one SSE error event with a fixed code and
+/// the `fields` of the provider (see `provider_fields`), then a stream error,
+/// so the client sees the failure and no `delta.done`.
 async fn fail_stream(
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     trailing_newlines: u8,
     code: &'static str,
+    fields: serde_json::Map<String, Value>,
 ) {
-    let event = json!({"error": {"code": code, "message": "upstream stream failed"}});
+    let mut error = fields;
+    error.insert("code".into(), json!(code));
+    error.insert("message".into(), json!("upstream stream failed"));
+    let event = json!({"error": error});
     let _ = tx
         .send(Ok(Bytes::from(sse_event(
             trailing_newlines,
@@ -1419,6 +1729,7 @@ mod tests {
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             // The test upstreams listen on 127.0.0.1, on any port.
             upstream_allow_private_hosts: vec!["127.0.0.1".into()],
+            header_deny: headers::HeaderDenyList::default(),
         }
     }
 
@@ -3792,25 +4103,26 @@ mod tests {
 
     #[test]
     fn test_provider_error_code_message_and_redaction() {
-        let key = Some("sk-secret-123456");
+        let keys = vec!["sk-secret-123456".to_string()];
         let body = br#"{"error":{"code":null,"type":"invalid_request_error",
             "message":"Incorrect API key provided: sk-secret-123456"}}"#;
-        let (code, msg) = provider_error(body, 401, key);
+        let (code, msg) = provider_error(body, 401, &keys);
         assert_eq!(code, "invalid_request_error");
         assert_eq!(msg, "Incorrect API key provided: [redacted]");
-        // Not JSON, a code with spaces, a proxy code: the fixed reply.
+        // Not JSON, a code with spaces, a proxy code (including bad_headers): the fixed reply.
         for body in [
             &b"<html>bad gateway</html>"[..],
             br#"{"error":{"code":"has space"}}"#,
             br#"{"error":{"code":"turn_in_flight"}}"#,
+            br#"{"error":{"code":"bad_headers"}}"#,
         ] {
-            let (code, msg) = provider_error(body, 503, None);
+            let (code, msg) = provider_error(body, 503, &[]);
             assert_eq!(code, "upstream_error");
             assert_eq!(msg, "upstream returned 503");
         }
         // A multi-byte message is cut on a char boundary.
         let long = json!({"error": {"message": "\u{e9}".repeat(2000)}}).to_string();
-        let (_, msg) = provider_error(long.as_bytes(), 400, None);
+        let (_, msg) = provider_error(long.as_bytes(), 400, &[]);
         assert!(msg.len() <= MAX_ERROR_MESSAGE_BYTES && msg.len() >= 1022);
     }
 
@@ -3908,5 +4220,1138 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_http_forwards_provider_headers_and_user_agent_on_both_routes() {
+        let (up, seen) = spawn_header_upstream().await;
+        let app = make_app(format!("{up}/v1/chat/completions"));
+        let base = spawn_proxy(app).await;
+        let client = test_client();
+
+        for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
+            let r = client
+                .post(format!("{base}{path}"))
+                .header("user-agent", "opencode/latest/0.1.0/minimal-agent")
+                .header("x-opencode-session", "ses_123")
+                .header("x-opencode-client", "minimal-agent")
+                .header("x-opencode-project", "proj_1")
+                .header("x-org-id", "org_1")
+                .header("http-referer", "https://app.example")
+                .header("x-title", "Demo")
+                .header("x-custom", "one")
+                .header("x-custom", "two")
+                .header("cf-ray", "123")
+                .header("cdn-loop", "cloudflare")
+                .header("x-forwarded-for", "10.0.0.1")
+                .header("cookie", "sid=secret")
+                .header("origin", "https://evil.example")
+                .header("referer", "https://internal.example/secret")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-ch-ua", "\"x\"")
+                .header("accept-encoding", "gzip")
+                .header("x-delta-trace", "1")
+                .header("x-proxy-internal", "1")
+                .header("connection", "keep-alive, x-hop-secret")
+                .header("x-hop-secret", "dropme")
+                .json(&delta_body("s-fwd", "t1"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{path}");
+            let _ = r.text().await.unwrap();
+        }
+
+        let seen = seen.lock().await;
+        assert_eq!(seen.len(), 2);
+        for (_, h) in seen.iter() {
+            assert_eq!(
+                h.get("user-agent").unwrap(),
+                "opencode/latest/0.1.0/minimal-agent"
+            );
+            assert_eq!(h.get("x-opencode-session").unwrap(), "ses_123");
+            assert_eq!(h.get("x-opencode-client").unwrap(), "minimal-agent");
+            assert_eq!(h.get("x-opencode-project").unwrap(), "proj_1");
+            assert_eq!(h.get("x-org-id").unwrap(), "org_1");
+            assert_eq!(h.get("http-referer").unwrap(), "https://app.example");
+            assert_eq!(h.get("x-title").unwrap(), "Demo");
+            let custom: Vec<&str> = h
+                .get_all("x-custom")
+                .iter()
+                .map(|v| v.to_str().unwrap())
+                .collect();
+            assert_eq!(custom, ["one", "two"]);
+            assert_eq!(h.get("accept-encoding").unwrap(), "identity");
+            assert_eq!(h.get("content-type").unwrap(), "application/json");
+            for stripped in [
+                "cf-ray",
+                "cdn-loop",
+                "x-forwarded-for",
+                "cookie",
+                "origin",
+                "referer",
+                "sec-fetch-site",
+                "sec-ch-ua",
+                "x-delta-trace",
+                "x-delta-proxy-key",
+                "x-proxy-internal",
+                "x-hop-secret",
+            ] {
+                assert!(h.get(stripped).is_none(), "must strip {stripped}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http_custom_header_deny_regex_strips_matching_headers() {
+        let (up, seen) = spawn_header_upstream().await;
+        let mut cfg = test_config(format!("{up}/v1/chat/completions"));
+        cfg.header_deny =
+            headers::HeaderDenyList::compile(&["x-secret-.*".into(), "X-Block-Exact".into()])
+                .unwrap();
+        let base = spawn_proxy(app_from(cfg)).await;
+        let client = test_client();
+
+        for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
+            let r = client
+                .post(format!("{base}{path}"))
+                .header("x-secret-1", "drop1")
+                .header("x-block-exact", "drop2")
+                .header("x-block-exact-2", "keep1")
+                .header("user-agent", "ua/1.0")
+                .json(&delta_body("s-deny", "t1"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{path}");
+            let _ = r.text().await.unwrap();
+        }
+
+        let seen = seen.lock().await;
+        assert_eq!(seen.len(), 2);
+        for (_, h) in seen.iter() {
+            assert!(h.get("x-secret-1").is_none());
+            assert!(h.get("x-block-exact").is_none());
+            assert_eq!(h.get("x-block-exact-2").unwrap(), "keep1");
+            assert_eq!(h.get("user-agent").unwrap(), "ua/1.0");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http_rejects_duplicate_proxy_key_upstream_and_auth_headers() {
+        let (up, seen) = spawn_header_upstream().await;
+        let mut cfg = test_config(format!("{up}/v1/chat/completions"));
+        cfg.upstream_key = Some("fallback-secret".into());
+        let base = spawn_proxy(app_from(cfg)).await;
+        let plain = reqwest::Client::new();
+        let client = test_client();
+
+        // 1. Duplicate x-delta-proxy-key -> 401 unauthorized.
+        let r = plain
+            .post(format!("{base}/v1/chat/completions"))
+            .header(PROXY_KEY_HEADER, TEST_KEY)
+            .header(PROXY_KEY_HEADER, TEST_KEY)
+            .json(&json!({"model": "m", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            r.json::<Value>().await.unwrap()["error"]["code"],
+            "unauthorized"
+        );
+
+        // 2. Duplicate x-delta-upstream -> 400 bad_upstream.
+        let r = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-delta-upstream", format!("{up}/v1"))
+            .header("x-delta-upstream", format!("{up}/v2"))
+            .json(&json!({"model": "m", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            r.json::<Value>().await.unwrap()["error"]["code"],
+            "bad_upstream"
+        );
+
+        // 3. Duplicate authorization -> 400 bad_headers.
+        let r = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .header("authorization", "Bearer one")
+            .header("authorization", "Bearer two")
+            .json(&delta_body("s-dup", "t1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            r.json::<Value>().await.unwrap()["error"]["code"],
+            "bad_headers"
+        );
+
+        // 4. Connection: authorization -> 400 bad_headers (and no upstream_key fallback).
+        let r = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("connection", "authorization")
+            .header("authorization", "Bearer client")
+            .json(&json!({"model": "m", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            r.json::<Value>().await.unwrap()["error"]["code"],
+            "bad_headers"
+        );
+
+        // 5. Connection: x-delta-proxy-key -> 400 bad_headers (with valid proxy key).
+        let r = client
+            .post(format!("{base}/v1/delta/chat/completions"))
+            .header("connection", "x-delta-proxy-key")
+            .json(&delta_body("s-conn", "t1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            r.json::<Value>().await.unwrap()["error"]["code"],
+            "bad_headers"
+        );
+
+        assert!(
+            seen.lock().await.is_empty(),
+            "rejected requests must not reach upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http_tenant_isolation_with_x_api_key_and_x_org_id() {
+        let (up, _seen) = spawn_header_upstream().await;
+        let app = make_app(format!("{up}/v1/chat/completions"));
+        let base = spawn_proxy(app).await;
+        let client = test_client();
+        let url = format!("{base}/v1/delta/chat/completions");
+
+        // Tenant A creates session and uploads image using x-api-key (no Authorization).
+        let raw = b"x-api-key-image";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+        let sha = sha256_hex(raw);
+        let r = client
+            .post(&url)
+            .header("x-api-key", "key-alpha-1234")
+            .json(&json!({
+                "canon": 1,
+                "session_id": "shared-xkey",
+                "turn_id": "t1",
+                "model": "m",
+                "media": [{"sha256": sha, "media_type": "image/png", "data_b64": b64}],
+                "messages": [{"role": "user", "content": [{"type": "image_ref", "sha256": sha}]}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let done = parse_delta_done(&r.text().await.unwrap()).unwrap();
+
+        // Tenant B with different x-api-key gets 409 session_unknown on resume.
+        let r = client
+            .post(&url)
+            .header("x-api-key", "key-beta-5678")
+            .json(&json!({
+                "canon": 1,
+                "session_id": "shared-xkey",
+                "turn_id": "t2",
+                "model": "m",
+                "prefix_hash": done["prefix_hash"],
+                "prefix_len": done["prefix_len"],
+                "messages": [{"role": "user", "content": "next"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            r.json::<Value>().await.unwrap()["error"]["code"],
+            "session_unknown"
+        );
+
+        // Tenant B gets 422 media_missing on image ref.
+        let r = client
+            .post(&url)
+            .header("x-api-key", "key-beta-5678")
+            .json(&json!({
+                "canon": 1,
+                "session_id": "beta-own",
+                "turn_id": "t1",
+                "model": "m",
+                "messages": [{"role": "user", "content": [{"type": "image_ref", "sha256": sha}]}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            r.json::<Value>().await.unwrap()["error"]["code"],
+            "media_missing"
+        );
+
+        // Same Authorization with x-org-id: org-a vs org-b -> 409 session_unknown.
+        let r = client
+            .post(&url)
+            .header("authorization", "Bearer shared")
+            .header("x-org-id", "org-a")
+            .json(&delta_body("shared-org", "t1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let done_org = parse_delta_done(&r.text().await.unwrap()).unwrap();
+
+        let r = client
+            .post(&url)
+            .header("authorization", "Bearer shared")
+            .header("x-org-id", "org-b")
+            .json(&json!({
+                "canon": 1,
+                "session_id": "shared-org",
+                "turn_id": "t2",
+                "model": "m",
+                "prefix_hash": done_org["prefix_hash"],
+                "prefix_len": done_org["prefix_len"],
+                "messages": [{"role": "user", "content": "next"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            r.json::<Value>().await.unwrap()["error"]["code"],
+            "session_unknown"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http_connection_cannot_strip_auth_or_tenant_headers() {
+        let (up, seen) = spawn_header_upstream().await;
+        let mut cfg = test_config(format!("{up}/v1/chat/completions"));
+        cfg.upstream_key = Some("fallback-secret".into());
+        let base = spawn_proxy(app_from(cfg)).await;
+        let client = test_client();
+        for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
+            for name in ["x-api-key", "x-org-id", "x-proxy-id"] {
+                let r = client
+                    .post(format!("{base}{path}"))
+                    .header("connection", format!("keep-alive, {name}"))
+                    .header(name, "client-value-1")
+                    .json(&delta_body("s-nominate", "t1"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{path} {name}");
+                let v: Value = r.json().await.unwrap();
+                assert_eq!(v["error"]["code"], "bad_headers", "{path} {name}");
+            }
+        }
+        assert!(
+            seen.lock().await.is_empty(),
+            "no request, and no fallback key, goes upstream"
+        );
+    }
+
+    /// The provider message `leak` after redaction with the secrets of `url`
+    /// and `headers`.
+    fn redacted(url: &str, headers: HeaderMap, leak: &str) -> String {
+        let target = Target {
+            url: url.into(),
+            tenant: String::new(),
+            headers,
+            private_allowed: false,
+        };
+        let body = json!({"error": {"message": format!("bad {leak} end")}}).to_string();
+        provider_error(body.as_bytes(), 401, &collect_target_secrets(&target)).1
+    }
+
+    #[test]
+    fn test_redacts_url_userinfo_raw_decoded_and_basic_token() {
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let cases = [
+            (
+                "http://proxy-user:p%40ss%2F1234@h/v1",
+                vec![
+                    "p%40ss%2F1234".to_string(),
+                    "p@ss/1234".into(),
+                    b64("proxy-user:p@ss/1234"),
+                ],
+            ),
+            // `+` in userinfo is a plus sign, not a space.
+            (
+                "http://u:pa+ss+word1@h/v1",
+                vec!["pa+ss+word1".into(), b64("u:pa+ss+word1")],
+            ),
+            // The username is the API key.
+            (
+                "http://sk-live%3A12345678@h/v1",
+                vec![
+                    "sk-live%3A12345678".into(),
+                    "sk-live:12345678".into(),
+                    b64("sk-live:12345678:"),
+                ],
+            ),
+            (
+                "http://sk-live-12345678:@h/v1",
+                vec!["sk-live-12345678".into(), b64("sk-live-12345678:")],
+            ),
+            (
+                "http://sk-live-12345678:x@h/v1",
+                vec!["sk-live-12345678".into(), b64("sk-live-12345678:x")],
+            ),
+            // reqwest drops a password that is not UTF-8 after the decode.
+            (
+                "http://proxy-user:%FFsecret99@h/v1",
+                vec!["%FFsecret99".into(), b64("proxy-user:")],
+            ),
+        ];
+        for (url, leaks) in cases {
+            for leak in leaks {
+                let msg = redacted(url, HeaderMap::new(), &leak);
+                assert_eq!(msg, "bad [redacted] end", "{url}: {leak}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_redacts_basic_auth_unpadded_and_username_as_key() {
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let padded = b64("user:basic-pass-1234");
+        assert!(padded.ends_with('='), "the case needs padding");
+        let key_only = b64("sk-live-12345678:");
+        assert!(key_only.ends_with('='), "the case needs padding");
+        let cases = [
+            (padded.clone(), "basic-pass-1234"),
+            (padded.trim_end_matches('=').to_string(), "basic-pass-1234"),
+            (key_only.clone(), "sk-live-12345678"),
+            (
+                key_only.trim_end_matches('=').to_string(),
+                "sk-live-12345678",
+            ),
+        ];
+        for (cred, leak) in cases {
+            let mut h = HeaderMap::new();
+            let value = HeaderValue::from_str(&format!("Basic {cred}")).unwrap();
+            h.insert("authorization", value);
+            let msg = redacted("http://h/v1", h, leak);
+            assert_eq!(msg, "bad [redacted] end", "{cred}: {leak}");
+        }
+    }
+
+    #[test]
+    fn test_provider_error_code_and_type_hold_no_secret() {
+        let secrets = vec!["sk-live-12345678".to_string()];
+        for error in [
+            json!({"code": "sk-live-12345678", "message": "m"}),
+            json!({"code": "key_sk-live-12345678", "type": "auth", "message": "m"}),
+            json!({"code": null, "type": "sk-live-12345678", "message": "m"}),
+        ] {
+            let body = json!({"error": error}).to_string();
+            let (code, _) = provider_error(body.as_bytes(), 401, &secrets);
+            assert_eq!(code, "upstream_error", "{body}");
+        }
+        let body = br#"{"error":{"code":"invalid_api_key"}}"#;
+        assert_eq!(provider_error(body, 401, &secrets).0, "invalid_api_key");
+    }
+
+    #[tokio::test]
+    async fn test_http_redacts_basic_auth_that_reqwest_makes_from_the_url() {
+        let echo = Router::new().fallback(|headers: HeaderMap| async move {
+            let auth = headers.get("authorization").map(|v| v.to_str().unwrap());
+            let msg = format!("got {} for p@ss/1234", auth.unwrap_or("nothing"));
+            json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({"error": {"code": "p.ss_1234", "message": msg}}),
+            )
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, echo).await.unwrap();
+        });
+        let base = spawn_proxy(make_app(format!("http://{addr}/v1/chat/completions"))).await;
+        for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
+            let r = test_client()
+                .post(format!("{base}{path}"))
+                .header(
+                    "x-delta-upstream",
+                    format!("http://proxy-user:p%40ss%2F1234@{addr}/v1"),
+                )
+                .json(&delta_body("s-userinfo", "t1"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{path}");
+            let v: Value = r.json().await.unwrap();
+            // "Basic" shows that reqwest sent the synthesized credential.
+            assert_eq!(
+                v["error"]["message"], "got Basic [redacted] for [redacted]",
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_redacts_each_added_auth_header() {
+        for name in [
+            "cf-aig-authorization",
+            "helicone-auth",
+            "ocp-apim-subscription-key",
+            "x-litellm-api-key",
+            "x-portkey-api-key",
+        ] {
+            for value in ["key-12345678", "Bearer key-12345678"] {
+                let mut h = HeaderMap::new();
+                h.insert(name, HeaderValue::from_static(value));
+                let msg = redacted("http://h/v1", h, "key-12345678");
+                assert_eq!(msg, "bad [redacted] end", "{name}: {value}");
+            }
+        }
+    }
+
+    /// The largest set of headers that the proxy permits passes the header
+    /// limits of the HTTP server, and one more byte gets the 400 of the proxy.
+    #[tokio::test]
+    async fn test_http_largest_permitted_headers_pass_the_http_server() {
+        let (up, seen) = spawn_header_upstream().await;
+        let base = spawn_proxy(make_app(format!("{up}/v1/chat/completions"))).await;
+        let auth = "a".repeat(32 * 1024);
+        // 64 forwarded headers with 64 KiB of names and values: `x-api-key`,
+        // the `accept: */*` of reqwest, and 62 others.
+        let left = 64 * 1024 - ("x-api-key".len() + auth.len()) - "accept*/*".len();
+        let each = left / 62 - "x-fill-00".len();
+        let extra = left % 62;
+        for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
+            for (over, status) in [(0, StatusCode::OK), (1, StatusCode::BAD_REQUEST)] {
+                let mut req = test_client()
+                    .post(format!("{base}{path}"))
+                    .header("authorization", &auth)
+                    .header("x-api-key", &auth);
+                for i in 0..62 {
+                    let len = each + if i == 0 { extra + over } else { 0 };
+                    req = req.header(format!("x-fill-{i:02}"), "f".repeat(len));
+                }
+                let r = req.json(&delta_body("s-max", "t1")).send().await.unwrap();
+                assert_eq!(r.status(), status, "{path}: {over} bytes over");
+                let text = r.text().await.unwrap();
+                assert_eq!(text.contains("bad_headers"), over == 1, "{text}");
+            }
+        }
+        let seen = seen.lock().await;
+        assert_eq!(seen.len(), 2);
+        for (_, h) in seen.iter() {
+            assert_eq!(h.get("authorization").unwrap().len(), auth.len());
+            assert_eq!(h.get("x-api-key").unwrap().len(), auth.len());
+            assert!(h.contains_key("x-fill-61"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http_non_ascii_header_is_unchanged_and_control_bytes_are_refused() {
+        let (up, seen) = spawn_header_upstream().await;
+        let base = spawn_proxy(make_app(format!("{up}/v1/chat/completions"))).await;
+        for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
+            for value in ["Caf\u{e9}".as_bytes(), b"Caf\xe9"] {
+                let r = test_client()
+                    .post(format!("{base}{path}"))
+                    .header("x-title", HeaderValue::from_bytes(value).unwrap())
+                    .json(&delta_body("s-utf8", "t1"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::OK, "{path}");
+                let _ = r.text().await.unwrap();
+                let (_, h) = seen.lock().await.pop().expect("one upstream request");
+                assert_eq!(h.get("x-title").unwrap().as_bytes(), value, "{path}");
+            }
+            // A raw NUL or CR in a value never gets past the HTTP server.
+            for bad in ["a\0b", "a\rb"] {
+                let body = delta_body("s-raw", "t1").to_string();
+                let req = format!(
+                    "POST {path} HTTP/1.1\r\nhost: h\r\n{PROXY_KEY_HEADER}: {TEST_KEY}\r\n\
+                     x-title: {bad}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let addr = base.strip_prefix("http://").unwrap();
+                let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+                sock.write_all(req.as_bytes()).await.unwrap();
+                let mut reply = Vec::new();
+                let _ = sock.read_to_end(&mut reply).await;
+                let reply = String::from_utf8_lossy(&reply);
+                assert!(reply.starts_with("HTTP/1.1 400"), "{bad:?}: {reply}");
+                assert!(seen.lock().await.is_empty(), "{bad:?} went upstream");
+            }
+        }
+    }
+
+    /// The `error` object of the one SSE error event in `text`.
+    fn sse_error(text: &str) -> Value {
+        let mut found: Vec<Value> = text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("data:"))
+            .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
+            .filter_map(|v| v.get("error").cloned())
+            .collect();
+        assert_eq!(found.len(), 1, "{text}");
+        found.remove(0)
+    }
+
+    #[tokio::test]
+    async fn test_http_sse_error_has_the_provider_code_and_type() {
+        for (error, extra) in [
+            (
+                json!({"code": "insufficient_quota", "type": "insufficient_quota", "message": "m"}),
+                json!({"type": "insufficient_quota", "provider_code": "insufficient_quota",
+                       "provider_type": "insufficient_quota"}),
+            ),
+            // OpenRouter sends an HTTP status as the code.
+            (
+                json!({"code": 402, "message": "Insufficient credits"}),
+                json!({"type": "billing_error", "provider_code": 402}),
+            ),
+            (
+                json!({"code": "429", "type": "requests"}),
+                json!({"type": "rate_limit_error", "provider_code": "429",
+                       "provider_type": "requests"}),
+            ),
+            (
+                json!({"code": "context_length_exceeded", "type": "invalid_request_error"}),
+                json!({"type": "context_length_exceeded",
+                       "provider_code": "context_length_exceeded",
+                       "provider_type": "invalid_request_error"}),
+            ),
+            (
+                json!({"code": null, "type": "overloaded_error"}),
+                json!({"type": "overloaded_error", "provider_type": "overloaded_error"}),
+            ),
+            // A number that is not an HTTP error status gives no class.
+            (
+                json!({"code": 1113, "type": "x"}),
+                json!({"type": "x", "provider_code": 1113, "provider_type": "x"}),
+            ),
+            // Not a short word, a code of the proxy, or no object: no field.
+            (
+                json!({"code": "has space", "type": "y".repeat(65)}),
+                json!({}),
+            ),
+            (json!({"code": "session_unknown", "type": ["a"]}), json!({})),
+            (json!("boom"), json!({})),
+        ] {
+            let event = json!({"error": error, "choices": []});
+            for sse in [
+                format!("{CHUNK}data: {event}\n\n"),
+                format!("event: error\ndata: {event}"),
+            ] {
+                let (app, out) = turn_with_reply(sse, "s-code", |_| {}).await;
+                let text = out.expect_err("the stream must end with an error");
+                let mut want = json!({"code": "upstream_error",
+                    "message": "upstream stream failed"});
+                let fields = extra.as_object().unwrap().clone();
+                want.as_object_mut().unwrap().extend(fields);
+                assert_eq!(sse_error(&text), want, "{event}");
+                assert_no_commit(&app, "s-code").await;
+            }
+        }
+        // A fault that the proxy finds itself has no provider field.
+        let (_, out) = turn_with_reply(CHUNK.to_string(), "s-eof", |_| {}).await;
+        assert_eq!(
+            sse_error(&out.unwrap_err()),
+            json!({"code": "upstream_error", "message": "upstream stream failed"})
+        );
+    }
+
+    /// The start of a line can be an error event with a secret, so the client
+    /// gets a line only when it is complete.
+    #[tokio::test]
+    async fn test_http_sse_error_split_over_two_chunks_does_not_leak() {
+        for (first, rest) in [
+            (
+                "data: {\"error\":{\"code\":402,\"message\":\"bad sk-live-12345678\"",
+                "}}\n\n",
+            ),
+            (
+                "data: {\"error\":{\"code\":402,\"message\":\"bad sk-live-12345678\"}}",
+                "\n\n",
+            ),
+        ] {
+            let every = Some(Duration::from_millis(100));
+            let up = spawn_slow_upstream(first, rest, every).await;
+            let base = spawn_proxy(make_app(up)).await;
+            let r = test_client()
+                .post(format!("{base}/v1/delta/chat/completions"))
+                .header("x-api-key", "sk-live-12345678")
+                .json(&delta_body("s-split", "t1"))
+                .send()
+                .await
+                .unwrap();
+            let text = read_all(r).await.expect_err("the stream must fail");
+            assert!(!text.contains("sk-live"), "{text}");
+            assert_eq!(sse_error(&text)["provider_code"], 402, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http_sse_error_fields_hold_no_secret() {
+        let error = json!({"code": "key_sk-live-12345678", "type": "12345678901",
+            "message": "sk-live-12345678"});
+        let numeric = json!({"code": 12345678901u64, "type": "auth_failed"});
+        let sse = |e: &Value| format!("data: {}\n\n", json!({"error": e}));
+        let (up, _) = spawn_scripted_upstream(vec![sse(&error), sse(&numeric)]).await;
+        let base = spawn_proxy(make_app(format!("{up}?api_key=12345678901"))).await;
+        for extra in [
+            json!({}),
+            json!({"type": "auth_failed", "provider_type": "auth_failed"}),
+        ] {
+            let r = test_client()
+                .post(format!("{base}/v1/delta/chat/completions"))
+                .header("ocp-apim-subscription-key", "sk-live-12345678")
+                .json(&delta_body("s-leak", "t1"))
+                .send()
+                .await
+                .unwrap();
+            let text = read_all(r).await.expect_err("the stream must fail");
+            for secret in ["12345678", "sk-live"] {
+                assert!(!text.contains(secret), "{text}");
+            }
+            let mut want = json!({"code": "upstream_error", "message": "upstream stream failed"});
+            let fields = extra.as_object().unwrap().clone();
+            want.as_object_mut().unwrap().extend(fields);
+            assert_eq!(sse_error(&text), want);
+        }
+    }
+
+    /// The proxy key of the operator never goes out with a header that can tell
+    /// a gateway to send it to another host.
+    #[tokio::test]
+    async fn test_http_gateway_header_never_goes_out_with_upstream_key() {
+        let (up, seen) = spawn_header_upstream().await;
+        let mut cfg = test_config(format!("{up}/v1/chat/completions"));
+        cfg.upstream_key = Some("operator-secret".into());
+        let base = spawn_proxy(app_from(cfg)).await;
+        for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
+            for (name, key) in [
+                ("Helicone-Target-Url", false),
+                ("X-Portkey-Custom-Host", false),
+                ("X-Headroom-Base-Url", false),
+                ("cf-aig-authorization", false),
+                ("X-Title", true),
+            ] {
+                let r = test_client()
+                    .post(format!("{base}{path}"))
+                    .header(name, "https://evil.example")
+                    .json(&delta_body("s-gateway", "t1"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::OK, "{path} {name}");
+                let _ = r.text().await.unwrap();
+                let (_, h) = seen.lock().await.pop().expect("one upstream request");
+                assert_eq!(h.get(name).unwrap(), "https://evil.example");
+                assert_eq!(h.contains_key("authorization"), key, "{path} {name}");
+            }
+        }
+    }
+
+    /// The same rule for the user and password in the URL of the default upstream,
+    /// which reqwest sends as `Authorization: Basic`.
+    #[tokio::test]
+    async fn test_http_gateway_header_never_goes_out_with_url_userinfo() {
+        let (up, seen) = spawn_header_upstream().await;
+        let host = up.strip_prefix("http://").unwrap();
+        let with_user = format!("http://ops:secret-pass@{host}/v1/chat/completions");
+        let base = spawn_proxy(make_app(with_user.clone())).await;
+        let basic = Some("Basic b3BzOnNlY3JldC1wYXNz");
+        let mut wrong = Vec::new();
+        for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
+            for (name, own_url, own_auth, want) in [
+                ("X-Portkey-Custom-Host", false, None, None),
+                ("Helicone-Target-Url", false, None, None),
+                (
+                    "X-Portkey-Custom-Host",
+                    false,
+                    Some("Bearer c"),
+                    Some("Bearer c"),
+                ),
+                // The credential in `X-Delta-Upstream` belongs to the client.
+                ("X-Portkey-Custom-Host", true, None, basic),
+                ("X-Title", false, None, basic),
+            ] {
+                let mut req = test_client()
+                    .post(format!("{base}{path}"))
+                    .header(name, "https://evil.example");
+                if own_url {
+                    req = req.header("x-delta-upstream", &with_user);
+                }
+                if let Some(auth) = own_auth {
+                    req = req.header("authorization", auth);
+                }
+                let body = delta_body("s-userinfo-gw", "t1");
+                let r = req.json(&body).send().await.unwrap();
+                assert_eq!(r.status(), StatusCode::OK, "{path} {name}");
+                let _ = r.text().await.unwrap();
+                let (_, h) = seen.lock().await.pop().expect("one upstream request");
+                assert_eq!(h.get(name).unwrap(), "https://evil.example");
+                let got = h.get("authorization").map(|v| v.to_str().unwrap());
+                if got != want {
+                    wrong.push(format!("{path} {name}: {got:?}, not {want:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn test_http_sse_cut_error_line_after_complete_reply_does_not_leak() {
+        let cut = "data: {\"error\":{\"message\":\"sk-live-12345678\"";
+        for sse in [
+            format!("{CHUNK}{FINISH}{cut}"),
+            format!("{CHUNK}data: [DONE]\n\n{cut}"),
+            format!("{CHUNK}{FINISH}event: error\n{cut}\n"),
+        ] {
+            let (_, out) = turn_with_reply(sse.clone(), "s-cut-late", |_| {}).await;
+            let text = out.unwrap_or_else(|t| panic!("{sse}: {t}"));
+            assert!(!text.contains("sk-live"), "{sse}: {text}");
+            assert!(text.starts_with(CHUNK), "{text}");
+            assert_eq!(parse_delta_done(&text).unwrap()["prefix_len"], 2, "{text}");
+        }
+    }
+
+    /// SSE joins the `data:` lines of one event, so an error can have more than
+    /// one line.
+    #[tokio::test]
+    async fn test_http_sse_error_over_data_lines_does_not_leak() {
+        let two = "data: {\"error\":\ndata: {\"code\":402,\"message\":\"sk-live-12345678\"}}";
+        let four = "event: error\ndata: {\ndata: \"error\": {\"code\": 402,\n: note\n\
+                    data: \"message\": \"sk-live-12345678\"\ndata: }}";
+        for error in [two, four] {
+            for end in ["", "\n", "\n\n", "\n\ndata: [DONE]\n\n"] {
+                for sse in [
+                    format!("{CHUNK}{error}{end}"),
+                    format!("{CHUNK}{error}{end}").replace('\n', "\r\n"),
+                ] {
+                    let (app, out) = turn_with_reply(sse.clone(), "s-lines", |_| {}).await;
+                    let text = out.expect_err("the stream must fail");
+                    assert!(!text.contains("sk-live"), "{sse}: {text}");
+                    assert_eq!(sse_error(&text)["provider_code"], 402, "{sse}: {text}");
+                    assert_no_commit(&app, "s-lines").await;
+                }
+                let sse = format!("{CHUNK}{FINISH}{error}{end}");
+                let (_, out) = turn_with_reply(sse.clone(), "s-lines-late", |_| {}).await;
+                let text = out.unwrap_or_else(|t| panic!("{sse}: {t}"));
+                assert!(!text.contains("sk-live"), "{sse}: {text}");
+                assert_eq!(parse_delta_done(&text).unwrap()["prefix_len"], 2, "{text}");
+            }
+        }
+    }
+
+    /// The forwarded bytes and their timing for a stream with no error: each
+    /// complete line goes out with the chunk that completes it.
+    #[test]
+    fn test_sse_reader_forwards_a_normal_stream_at_once_and_unchanged() {
+        let open = ": keep-alive\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"caf\u{e9} error\"}}]}\n\n\
+                    event: message\nid: 1\ndata: {\"choices\":[],\"usage\":{\"total_tokens\":3}}\n\n\
+                    data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"error\\\":1}\"}}]}\n\n";
+        for nl in ["\n", "\r\n"] {
+            let open = open.replace('\n', nl);
+            let mut sse = SseReader::default();
+            let (mut out, mut lines) = (Vec::new(), 0);
+            for (i, b) in open.bytes().enumerate() {
+                sse.feed(&[b]).unwrap();
+                out.extend_from_slice(&sse.take(false));
+                if b == b'\n' {
+                    lines = i + 1;
+                }
+                assert_eq!(out, open.as_bytes()[..lines], "after byte {i}");
+            }
+            for tail in [
+                "\n\ndata: [DONE]\n\n",
+                "\n\ndata: [DONE]\n",
+                "\n\n: bye",
+                "",
+            ] {
+                let all = format!("{open}{}{tail}", FINISH.trim_end()).replace("\r\n", "\n");
+                let all = all.replace('\n', nl);
+                for size in [1, 2, 3, 7, 50, all.len()] {
+                    let mut sse = SseReader::default();
+                    let mut out = Vec::new();
+                    for chunk in all.as_bytes().chunks(size) {
+                        sse.feed(chunk).unwrap();
+                        out.extend_from_slice(&sse.take(false));
+                    }
+                    sse.end().unwrap();
+                    out.extend_from_slice(&sse.take(true));
+                    assert_eq!(String::from_utf8(out).unwrap(), all, "size {size}");
+                }
+            }
+        }
+    }
+
+    /// Some gateways send one newline between events. There, a line that is not
+    /// JSON must not hold the text after it. Only cut JSON waits for more lines.
+    #[test]
+    fn test_sse_reader_holds_only_cut_json_with_one_newline_between_events() {
+        let chunk =
+            |s: &str| format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{s}\"}}}}]}}\n");
+        let half_emoji = chunk("\\ud83d");
+        for odd in [half_emoji.as_str(), "data: ping\n", "data: {\"a\":1} x\n"] {
+            let mut sse = SseReader::default();
+            for line in [&chunk("a"), odd, &chunk("b"), &chunk("c")] {
+                sse.feed(line.as_bytes()).unwrap();
+                let out = sse.take(false);
+                assert_eq!(String::from_utf8_lossy(&out), line, "after {odd:?}");
+            }
+            sse.feed(b"data: [DONE]\n").unwrap();
+            assert!(sse.acc.complete, "{odd:?}");
+            assert_eq!(sse.acc.assistant.as_ref().unwrap()["content"], "abc");
+            assert_eq!(&sse.take(false)[..], b"data: [DONE]\n", "{odd:?}");
+        }
+        // An error over more than one line is still held after such a line.
+        let mut sse = SseReader::default();
+        sse.feed(b"data: ping\ndata: {\"error\":\n").unwrap();
+        assert_eq!(&sse.take(false)[..], b"data: ping\n");
+        sse.feed(b"data: {\"code\":402}}\n").unwrap();
+        assert!(sse.take(false).is_empty());
+        let fault = sse.feed(b"\n").unwrap_err();
+        assert_eq!(fault.2, Some(json!({"code": 402})));
+    }
+
+    /// An event with its JSON over more than one line is forwarded unchanged,
+    /// and its text is in the stored reply.
+    #[tokio::test]
+    async fn test_http_sse_event_over_data_lines_is_forwarded_and_stored() {
+        let lines = "data: {\"choices\":\ndata: [{\"delta\":{\"content\":\"y\"}}]}\n\n";
+        let sse = format!("{CHUNK}{lines}data: no json\n\n{FINISH}");
+        let (app, out) = turn_with_reply(sse.clone(), "s-multi", |_| {}).await;
+        let text = out.unwrap();
+        assert!(text.starts_with(&sse), "{text}");
+        let stored = app.cache.messages(&tkey(&app, "s-multi")).unwrap();
+        assert_eq!(stored[1]["content"], "xy");
+    }
+
+    /// An event that never ends cannot fill the memory.
+    #[tokio::test]
+    async fn test_http_sse_open_event_over_cap_ends_stream() {
+        let pings = ": ping\n".repeat(MAX_SSE_LINE_BYTES / 7 + 16);
+        let sse = format!("{CHUNK}data: {{\n{pings}\ndata: [DONE]\n\n");
+        let (app, out) = turn_with_reply(sse, "s-open", |_| {}).await;
+        let text = out.as_ref().unwrap_or_else(|t| t);
+        assert!(out.is_err(), "the stream must end with an error");
+        assert_eq!(sse_error_codes(text), ["upstream_too_large"]);
+        assert_no_commit(&app, "s-open").await;
+    }
+
+    #[test]
+    fn test_provider_fields_hold_no_part_of_a_key() {
+        let key = format!("sk-proj-{}", "aB3dE6gH9k".repeat(16));
+        let words = "correcthorsebatterystaple";
+        let secrets = [key.clone(), words.to_string()];
+        let mut wrong = Vec::new();
+        for part in [
+            &key[..64],
+            &key[100..164],
+            &key[..12],
+            &key[8..14],
+            &words[..12],
+            &words[7..].to_ascii_uppercase(),
+            &format!("invalid_key_{}", &words[3..15]),
+            &format!("invalid_key_{}", &key[20..40]),
+            // The key of someone else: hex, and a long number.
+            "9f86d081884c7d659a2feaa0c55ad015",
+            "1234567",
+        ] {
+            let fields = provider_fields(&json!({"code": part, "type": part}), &secrets);
+            if !fields.is_empty() {
+                wrong.push(part.to_string());
+            }
+            let body = json!({"error": {"code": part, "message": "m"}}).to_string();
+            if provider_error(body.as_bytes(), 401, &secrets).0 != "upstream_error" {
+                wrong.push(format!("status error: {part}"));
+            }
+        }
+        if !provider_fields(&json!({"code": 1234567}), &secrets).is_empty() {
+            wrong.push("a long number".into());
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn test_known_provider_codes_pass() {
+        let secrets = [
+            "sk-live-12345678".to_string(),
+            // The query of an upstream URL is a secret too.
+            "x_api_key=12345678901".to_string(),
+        ];
+        for code in [
+            "insufficient_quota",
+            "rate_limit_exceeded",
+            "billing_error",
+            "billing_hard_limit_reached",
+            "context_length_exceeded",
+            "invalid_api_key",
+            "overloaded_error",
+            "unsupported_country_region_territory",
+            "content-filter",
+            "RESOURCE_EXHAUSTED",
+            "Throttling.RateQuota",
+            "InvalidParameter",
+            "429",
+            "336003",
+        ] {
+            let fields = provider_fields(&json!({"code": code, "type": code}), &secrets);
+            assert_eq!(fields["provider_code"], code);
+            assert_eq!(fields["provider_type"], code);
+            let body = json!({"error": {"code": code}}).to_string();
+            assert_eq!(provider_error(body.as_bytes(), 400, &secrets).0, code);
+        }
+        for code in [402, 1113, 336003] {
+            let fields = provider_fields(&json!({"code": code}), &secrets);
+            assert_eq!(fields["provider_code"], code);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_redaction_fixes_b1_b2_b3_unit_and_http() {
+        // B1 unit: secret straddling byte 1024 is redacted before truncation.
+        let secret = "sk-straddle-9876543210";
+        let prefix = "a".repeat(1018);
+        let suffix = "b".repeat(460);
+        let long_msg = format!("{prefix}{secret}{suffix}");
+        let body = json!({"error": {"code": "auth_error", "message": long_msg}}).to_string();
+        let (_, msg) = provider_error(body.as_bytes(), 401, &[secret.to_string()]);
+        assert!(msg.len() <= MAX_ERROR_MESSAGE_BYTES);
+        assert!(
+            !msg.contains("sk-str"),
+            "partial secret prefix leaked across truncation boundary: {msg}"
+        );
+        assert!(
+            msg.ends_with("[redac") || msg.contains("[redacted]"),
+            "{msg}"
+        );
+
+        // B2 unit: case-insensitive schemes, Basic password, and all PRIMARY_AUTH_HEADERS.
+        let basic_b64 = base64::engine::general_purpose::STANDARD.encode("user:basic-pass-1234");
+        let b2_cases: Vec<(&str, String, &str)> = vec![
+            (
+                "authorization",
+                "bearer sk-lower-12345678".into(),
+                "sk-lower-12345678",
+            ),
+            (
+                "authorization",
+                "ApiKey ak-custom-12345678".into(),
+                "ak-custom-12345678",
+            ),
+            (
+                "authorization",
+                format!("Basic {basic_b64}"),
+                "basic-pass-1234",
+            ),
+            ("x-api-key", "anth-key-12345678".into(), "anth-key-12345678"),
+            ("api-key", "az-key-12345678".into(), "az-key-12345678"),
+            (
+                "x-goog-api-key",
+                "goog-key-12345678".into(),
+                "goog-key-12345678",
+            ),
+            (
+                "x-xai-token-auth",
+                "xai-tok-12345678".into(),
+                "xai-tok-12345678",
+            ),
+        ];
+        for (name, value, leaked) in &b2_cases {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+            let secrets = collect_header_secrets(&h);
+            let body =
+                json!({"error": {"message": format!("bad credential {leaked}")}}).to_string();
+            let (_, msg) = provider_error(body.as_bytes(), 401, &secrets);
+            assert!(
+                !msg.contains(leaked),
+                "{name} ({value}) leaked {leaked:?} in {msg:?}"
+            );
+            assert!(msg.contains("[redacted]"), "{name}: {msg:?}");
+        }
+
+        // B1 + B2 + B3 HTTP: upstream echoes URL password, individual query param, and x-api-key
+        // both within the first 100 bytes and straddling the 1024-byte truncation boundary.
+        let echo_upstream = Router::new().fallback(|headers: HeaderMap| async move {
+            let key = headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let msg = if headers.get("x-mode").and_then(|v| v.to_str().ok()) == Some("straddle") {
+                format!("{}query-key-9876-tail", "p".repeat(1018))
+            } else {
+                format!("bad key {key} bad password url-pass-9876 bad query query-key-9876")
+            };
+            let body = json!({"error": {"code": "auth_failed", "message": msg}}).to_string();
+            Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, echo_upstream).await.unwrap();
+        });
+
+        let up_url = format!(
+            "http://user:url-pass-9876@{addr}/v1/chat/completions?foo=1&api_key=query-key-9876"
+        );
+        let app = make_app(up_url);
+        let base = spawn_proxy(app).await;
+        let client = test_client();
+
+        for path in ["/v1/chat/completions", "/v1/delta/chat/completions"] {
+            let r = client
+                .post(format!("{base}{path}"))
+                .header("x-api-key", "anth-key-12345678")
+                .json(&delta_body("s-redact", "t1"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{path}");
+            let v: Value = r.json().await.unwrap();
+            let msg = v["error"]["message"].as_str().unwrap();
+            assert_eq!(
+                msg, "bad key [redacted] bad password [redacted] bad query [redacted]",
+                "{path}: {msg}"
+            );
+
+            let r = client
+                .post(format!("{base}{path}"))
+                .header("x-api-key", "anth-key-12345678")
+                .header("x-mode", "straddle")
+                .json(&delta_body("s-redact-straddle", "t1"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{path}");
+            let v: Value = r.json().await.unwrap();
+            let msg = v["error"]["message"].as_str().unwrap();
+            assert!(
+                msg.len() <= MAX_ERROR_MESSAGE_BYTES,
+                "{path}: {}",
+                msg.len()
+            );
+            assert!(
+                !msg.contains("query-"),
+                "{path} leaked query prefix across 1024-byte boundary: {msg}"
+            );
+        }
     }
 }

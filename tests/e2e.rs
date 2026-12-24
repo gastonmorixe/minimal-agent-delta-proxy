@@ -1360,3 +1360,146 @@ async fn only_no_argument_starts_the_server() {
         assert!(home.walk().is_empty(), "{args:?} wrote to the home");
     }
 }
+
+#[tokio::test]
+async fn invalid_header_deny_regex_refuses_to_start() {
+    let up = Upstream::start().await;
+
+    // 1. Invalid regex in HEADER_DENY_PATTERNS env var.
+    let home = Home::new();
+    let run = Proxy::command(&home, &up, 0)
+        .env("HEADER_DENY_PATTERNS", r#"["[invalid"]"#)
+        .output();
+    let out = timeout(secs(10), run).await.expect("no exit").unwrap();
+    let log = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{log}");
+    assert!(log.contains("header_deny_patterns[0]"), "{log}");
+    assert!(!log.contains("panicked"), "{log}");
+
+    // 2. Invalid regex in config.jsonc.
+    let home = Home::new();
+    fs::write(
+        home.0.join("config.jsonc"),
+        r#"{"header_deny_patterns": ["[invalid"]}"#,
+    )
+    .unwrap();
+    let run = Proxy::command(&home, &up, 0).output();
+    let out = timeout(secs(10), run).await.expect("no exit").unwrap();
+    let log = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{log}");
+    assert!(log.contains("header_deny_patterns[0]"), "{log}");
+    assert!(!log.contains("panicked"), "{log}");
+}
+
+#[tokio::test]
+async fn e2e_header_forwarding_deny_patterns_and_redaction() {
+    let seen: Arc<Mutex<Vec<axum::http::HeaderMap>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = seen.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = listener.local_addr().unwrap().to_string();
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: axum::http::HeaderMap, body: Bytes| {
+            let seen = seen_srv.clone();
+            async move {
+                seen.lock().unwrap().push(headers.clone());
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                let text = req["messages"][0]["content"].as_str().unwrap_or("");
+                if text.contains("ECHO_ERR") {
+                    let api_key = headers
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let msg = format!(
+                        "bad key {api_key} bad pass url-pass-e2e99 bad query query-key-e2e99"
+                    );
+                    let err = json!({"error": {"code": "auth_error", "message": msg}});
+                    return (StatusCode::UNAUTHORIZED, err.to_string()).into_response();
+                }
+                let sse = concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                ([("content-type", "text/event-stream")], sse).into_response()
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let home = Home::new();
+    let up = Upstream {
+        addr: up_addr.clone(),
+        bodies: mpsc::unbounded_channel().1,
+        gate: Arc::new(Semaphore::new(0)),
+    };
+    let env: [(&str, &str); 1] = [("HEADER_DENY_PATTERNS", "x-drop-[0-9]{1,2}")];
+    let proxy = Proxy::start(&home, &up, &env, None).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Turn 1: succeeds and forwards allowed headers while stripping Layer 2 + Layer 3.
+    let r = client
+        .post(&proxy.url)
+        .header("x-delta-proxy-key", "fixture-key")
+        .header("user-agent", "opencode/latest/0.1.0/minimal-agent")
+        .header("x-opencode-session", "ses_e2e_1")
+        .header("x-api-key", "e2e-x-api-key-9999")
+        .header("x-drop-12", "must-strip")
+        .header("cf-ray", "must-strip-cf")
+        .json(&json!({
+            "canon": 1,
+            "session_id": "e2e-hdr",
+            "turn_id": "t1",
+            "model": "test",
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let _ = r.text().await.unwrap();
+
+    {
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let h = &recorded[0];
+        assert_eq!(
+            h.get("user-agent").unwrap(),
+            "opencode/latest/0.1.0/minimal-agent"
+        );
+        assert_eq!(h.get("x-opencode-session").unwrap(), "ses_e2e_1");
+        assert_eq!(h.get("x-api-key").unwrap(), "e2e-x-api-key-9999");
+        assert_eq!(h.get("accept-encoding").unwrap(), "identity");
+        assert!(h.get("authorization").is_none());
+        assert!(h.get("x-drop-12").is_none());
+        assert!(h.get("cf-ray").is_none());
+    }
+
+    // Turn 2: upstream error echoing x-api-key, URL password, and query param value.
+    let err_upstream = format!(
+        "http://user:url-pass-e2e99@{up_addr}/v1/chat/completions?foo=1&api_key=query-key-e2e99"
+    );
+    let r = client
+        .post(&proxy.url)
+        .header("x-delta-proxy-key", "fixture-key")
+        .header("x-delta-upstream", &err_upstream)
+        .header("x-api-key", "e2e-x-api-key-9999")
+        .json(&json!({
+            "canon": 1,
+            "session_id": "e2e-hdr-err",
+            "turn_id": "t2",
+            "model": "test",
+            "messages": [{"role": "user", "content": "ECHO_ERR"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let body = r.text().await.unwrap();
+    let log = proxy.log.lock().unwrap().clone();
+    for text in [&body, &log] {
+        for secret in ["e2e-x-api-key-9999", "url-pass-e2e99", "query-key-e2e99"] {
+            assert!(!text.contains(secret), "leaked {secret:?} in {text}");
+        }
+    }
+    assert!(body.contains("[redacted]"), "{body}");
+}

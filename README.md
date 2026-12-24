@@ -87,7 +87,7 @@ Counters start again at each restart. Snapshots contain no keys, prompts or file
 
 | Path | Mode | Content |
 | --- | --- | --- |
-| `config.jsonc` | `0600` | Optional settings: `port`, `default_upstream_url`, `upstream_key`, `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `cache`, `media_cap_mb` (no effect), `upstream_idle_timeout_secs`, `upstream_total_timeout_secs`, `max_response_mb`, `upstream_allow_private_hosts`. |
+| `config.jsonc` | `0600` | Optional settings: `port`, `default_upstream_url`, `upstream_key`, `max_body_mb`, `session_ttl_secs`, `media_ttl_secs`, `cache`, `media_cap_mb` (no effect), `upstream_idle_timeout_secs`, `upstream_total_timeout_secs`, `max_response_mb`, `upstream_allow_private_hosts`, `header_deny_patterns`. |
 | `keys/proxy-keys.jsonc` | `0600` | Proxy keys: `{"keys": [{"name": "laptop", "key": "<hex>", "enabled": true}]}`. Make a key with `openssl rand -hex 32`. |
 | `logs/` | `0700` | The service (launchd or systemd) writes stdout and stderr here. |
 | `cache/`, `cache.stores` | `0700`, `0600` | The disk layer, and the list of its stores. |
@@ -154,6 +154,8 @@ unset auth
 
 The value does not go into the shell history or a process argument. `Deleted files: 0` can mean a wrong URL or value. If you do not know the value, use reset.
 
+When a request also forwards tenant-scoping headers (`api-key`, `cf-aig-authorization`, `chatgpt-account-id`, `helicone-auth`, `ocp-apim-subscription-key`, `openai-organization`, `openai-project`, `x-anthropic-organization-id`, `x-api-key`, `x-goog-api-key`, `x-litellm-api-key`, `x-org-id`, `x-portkey-api-key`, or `x-xai-token-auth`), each forwarded value is appended after `$auth` as `\n<lowercase-name>:<value>` in ascending ASCII header-name order (wire order for multi-value headers) before SHA-256 hashing. Requests with only `Authorization` hash identically to the recipe above. Only these headers separate tenants: two clients that differ only in another header share one tenant.
+
 ## Environment Variables
 
 | Name | Default | Meaning |
@@ -161,8 +163,8 @@ The value does not go into the shell history or a process argument. `Deleted fil
 | `DELTA_PROXY_HOME` | `$HOME/.minimal-agent/delta-proxy` | The home directory above. |
 | `DELTA_PROXY_KEY` | none | Comma-separated proxy keys, added to the keys of `keys/proxy-keys.jsonc`. With no enabled key, both `POST` endpoints give 401. |
 | `PORT` | `8787` | Listen port on `127.0.0.1`. |
-| `UPSTREAM_URL` | none (no built-in default) | Default upstream when a request has no `X-Delta-Upstream`. A base URL gets `/chat/completions` appended. With no default, a request without `X-Delta-Upstream` gets 400 `bad_upstream`. |
-| `UPSTREAM_KEY` | none | Upstream bearer token (empty is treated as unset). Used only when the client sends no `Authorization` and no `X-Delta-Upstream`. |
+| `UPSTREAM_URL` | none (no built-in default) | Default upstream when a request has no `X-Delta-Upstream`. A base URL gets `/chat/completions` appended. With no default, a request without `X-Delta-Upstream` gets 400 `bad_upstream`. For a user, a password or a key in this URL, see "Gateway headers". |
+| `UPSTREAM_KEY` | none | Upstream bearer token (empty is treated as unset). Used only when the client sends no `Authorization`, no primary auth header (`api-key`, `ocp-apim-subscription-key`, `x-api-key`, `x-goog-api-key`, `x-litellm-api-key`, `x-xai-token-auth`), no gateway header (`cf-aig-*`, `helicone-*`, `x-headroom-*`, `x-portkey-*`), and no `X-Delta-Upstream`. See "Gateway headers". |
 | `MAX_BODY_MB` | `90` | Decompressed request body cap in MiB (after gzip decompression). It must fit a full resend of the longest session: a client can resend the complete history. The log has a warning when a session is above 75 % of it. |
 | `SESSION_TTL_SECS` | `86400` | Session lifetime in seconds after the last use, and the maximum for `x-delta-session-ttl`. A session with an active turn does not expire. |
 | `MEDIA_TTL_SECS` | `86400` | Image lifetime in seconds after the last use, and the maximum for `x-delta-media-ttl`. An image in a session stays at least as long as that session. |
@@ -176,18 +178,62 @@ The value does not go into the shell history or a process argument. `Deleted fil
 | `UPSTREAM_TOTAL_TIMEOUT_SECS` | `900` | Longest time for one upstream request, from connect to the last byte, on the delta and the passthrough route. |
 | `MAX_RESPONSE_MB` | `64` | Cap on the bytes of one upstream reply on the delta route. Over the cap: SSE error event `upstream_too_large`, no commit. |
 | `UPSTREAM_ALLOW_PRIVATE_HOSTS` | empty | Comma list of exact hosts (`host` matches every port, `host:port` one port) that may be on a loopback, private, link-local or other blocked address (self-host). Every other host keeps the guard. See "Upstream address guard". The old `UPSTREAM_ALLOW_PRIVATE` refuses to start. |
+| `HEADER_DENY_PATTERNS` | empty | Extra regex deny list for forwarded client header names (full-name match, ASCII case-insensitive). Accepts a JSON array (`["x-a-[0-9]{1,3}", "x-b-.*"]`), newline list, or `;` list. Config: `header_deny_patterns`. Invalid syntax or limits refuse to start. |
 
 ## Headers
 
 | Header | Direction | Default / Rule | Meaning |
 | --- | --- | --- | --- |
-| `X-Delta-Proxy-Key` | Request | Required on both `POST` endpoints | A proxy key. A missing or wrong key gets 401 `unauthorized`. |
-| `X-Delta-Upstream` | Request | `UPSTREAM_URL` | Upstream for this request, `http` or `https` only. A base URL (`https://api.openai.com/v1`) gets `/chat/completions` appended. Invalid, absent with no default, or on a blocked address: 400 `bad_upstream`. |
-| `Authorization` | Request | Optional | Forwarded to upstream unchanged. With no client `Authorization` and no `X-Delta-Upstream`, the proxy sends `UPSTREAM_KEY`. |
-| `Content-Encoding` | Request | Optional (`gzip`) | Gzip-encoded bodies decompress automatically before body limit checks. |
-| `x-delta-session-ttl` | Request | `SESSION_TTL_SECS` | Idle lifetime in seconds of the session of this request only, clamped to 60 s .. `SESSION_TTL_SECS`. It never changes the lifetime of another session. |
-| `x-delta-media-ttl` | Request | `MEDIA_TTL_SECS` | Lifetime in seconds of the images in this request and its session, clamped to 60 s .. `MEDIA_TTL_SECS`. It can extend the lifetime of an image but not shorten it. |
+| `X-Delta-Proxy-Key` | Request | Required on both `POST` endpoints | A proxy key. A missing, duplicate, or wrong key gets 401 `unauthorized`. Never forwarded. |
+| `X-Delta-Upstream` | Request | `UPSTREAM_URL` | Upstream for this request, `http` or `https` only. A base URL (`https://api.openai.com/v1`) gets `/chat/completions` appended. Invalid, duplicate, absent with no default, or on a blocked address: 400 `bad_upstream`. Never forwarded. |
+| `Authorization` | Request | Optional | Forwarded to upstream unchanged (single header only; duplicates get 400 `bad_headers`). With no client `Authorization`, no primary auth header, no gateway header, and no `X-Delta-Upstream`, the proxy sends `UPSTREAM_KEY`. |
+| `Content-Encoding` | Request | Optional (`gzip`) | Gzip-encoded bodies decompress automatically before body limit checks. Never forwarded. |
+| `x-delta-session-ttl` | Request | `SESSION_TTL_SECS` | Idle lifetime in seconds of the session of this request only, clamped to 60 s .. `SESSION_TTL_SECS`. It never changes the lifetime of another session. Never forwarded. |
+| `x-delta-media-ttl` | Request | `MEDIA_TTL_SECS` | Lifetime in seconds of the images in this request and its session, clamped to 60 s .. `MEDIA_TTL_SECS`. It can extend the lifetime of an image but not shorten it. Never forwarded. |
+| Other client headers | Request | Forwarded via 3-layer deny list | Client headers such as `User-Agent`, `x-opencode-*`, `x-org-id`, `http-referer`, `x-title`, `x-api-key`, `api-key`, `x-goog-api-key`, and `x-xai-token-auth` are forwarded in exact multi-value order. See "Forwarded headers" below for the deny list and the limits. After filtering, the proxy forces `Content-Type: application/json` and `Accept-Encoding: identity`. A header over a limit gets 400 `bad_headers`. So does a `Connection` header with an invalid token, or one that names `Authorization`, an auth or tenant header (such as `x-api-key` or `x-org-id`), `x-delta-*`, `x-proxy-*`, `Host`, `Content-Length` or `Content-Type`. |
 | `x-delta-proxy` | Response | `1` | Added to streaming responses from passthrough and delta routes. |
+
+### Forwarded headers
+
+The proxy forwards each client header, except these:
+
+| Layer | Not forwarded |
+| --- | --- |
+| Safety (always) | `connection` and each header that it names, `keep-alive`, `proxy-connection`, `proxy-authenticate`, `proxy-authorization`, `proxy-authentication-info`, `te`, `trailer`, `transfer-encoding`, `upgrade`, `close`, `host`, `content-length`, `expect`, `content-encoding`, `accept-encoding`, `content-type`, HTTP/2 pseudo-headers (`:*`), `x-delta-*`, `x-proxy-*` |
+| Privacy (always) | `forwarded`, `via`, `x-forwarded-*`, `x-real-ip`, `x-client-ip`, `true-client-ip`, `fastly-client-ip`, `cf-*` except `cf-aig-*`, `cdn-loop`, `x-envoy-*`, `cookie`, `origin`, `referer`, `sec-fetch-*`, `sec-ch-ua*` |
+| Yours | Each name that a pattern in `header_deny_patterns` matches. A pattern cannot stop `Authorization`. |
+
+`cf-aig-*` headers are for [Cloudflare AI Gateway](https://developers.cloudflare.com/ai-gateway/glossary/). The client sets them, so the proxy forwards them.
+
+A request over one of these limits gets 400 `bad_headers`:
+
+| Limit | Value |
+| --- | ---: |
+| Value of an auth header | 32 KiB (32,768 bytes) |
+| Value of any other forwarded header | 8 KiB (8,192 bytes) |
+| Number of forwarded headers | 64 |
+| Names and values of all forwarded headers | 64 KiB (65,536 bytes) |
+| Names in `Connection` | 64 |
+
+- The auth headers are `Authorization`, `api-key`, `cf-aig-authorization`, `helicone-auth`, `ocp-apim-subscription-key`, `x-api-key`, `x-goog-api-key`, `x-litellm-api-key`, `x-portkey-api-key` and `x-xai-token-auth`. Their values are redacted from upstream error messages.
+- `Authorization` and the headers that are not forwarded do not count in the number and in the total.
+- The HTTP server has its own, higher limits for all headers of a request: 100 headers and about 400 KiB. Above them it replies 431.
+- A value that is not ASCII, for example `X-Title: Café`, is forwarded byte for byte. An auth header, `Connection` or `X-Delta-Upstream` with such a value gets 400.
+
+### Gateway headers
+
+A gateway can take the target host from a client header, for example [`Helicone-Target-Url`](https://docs.helicone.ai/helicone-headers/header-directory), [`x-portkey-custom-host`](https://portkey.ai/docs/product/ai-gateway/custom-hosts) or [`x-headroom-base-url`](https://docs.headroomlabs.ai/docs/configuration). It then sends `Authorization` to that host. So the proxy does not add `UPSTREAM_KEY` when the client sends a header that starts with `cf-aig-`, `helicone-`, `x-headroom-` or `x-portkey-`.
+
+- This includes the gateway keys, such as `helicone-auth`.
+- The proxy still forwards the headers.
+- It also counts a header that `Connection` or `header_deny_patterns` removes, and a header with an empty value.
+- The same rule applies to a user and password in `UPSTREAM_URL`, which normally go out as `Authorization: Basic`. The proxy removes them for such a request. It does not change a URL in `X-Delta-Upstream`.
+
+**To use a gateway, send the provider key in `Authorization`, next to the gateway headers.** Without it, the request goes out with no provider key, and the upstream usually answers 401.
+
+> **Warning:** The proxy knows only these four prefixes. If your default upstream is another gateway that lets a client select the host, do not set `UPSTREAM_KEY` or a user and password in `UPSTREAM_URL`, or stop its headers with `header_deny_patterns`. The proxy also does not check the request body for such a setting.
+
+> **Warning:** Do not put a key in the query of `UPSTREAM_URL` (`?api_key=...`) if the default upstream is a gateway. The proxy always sends the query, also with a gateway header, and a gateway can copy it to the host that the client selects. [Helicone does this](https://raw.githubusercontent.com/Helicone/helicone/main/worker/src/lib/clients/ProviderClient.ts) (`buildTargetUrl`).
 
 ## Upstream address guard
 
@@ -198,7 +244,7 @@ The proxy works with any provider endpoint and credential, so it has no host all
 | Limit | Value | When over |
 | --- | --- | --- |
 | Tool calls in one assistant message (`tool_calls[].index`) | 128 | SSE error event `upstream_error`, no commit |
-| One upstream SSE line | 1 MiB | SSE error event `upstream_too_large`, no commit |
+| One upstream SSE line, or one event with JSON over more than one `data:` line | 1 MiB | SSE error event `upstream_too_large`, no commit |
 | One upstream reply (delta route) | `MAX_RESPONSE_MB` | SSE error event `upstream_too_large`, no commit |
 | Idle time between upstream bytes | `UPSTREAM_IDLE_TIMEOUT_SECS` (300 s) | `upstream_timeout`, no commit |
 | One upstream request | `UPSTREAM_TOTAL_TIMEOUT_SECS` (900 s) | `upstream_timeout`, no commit |
@@ -206,9 +252,9 @@ The proxy works with any provider endpoint and credential, so it has no host all
 
 `upstream_timeout` is a 504 before the reply headers, and an SSE error event after them. The passthrough route has no SSE error events: there the stream breaks.
 
-A delta reply is complete when the upstream sent `data: [DONE]` or a `finish_reason`. An upstream error event before that, or a stream that ends without one of these, fails the turn with `upstream_error`. After that point, a limit, a timeout or an error event only ends the stream, and the turn is committed.
+A delta reply is complete when the upstream sent `data: [DONE]` or a `finish_reason`. An upstream error event or an event with cut JSON before that, or a stream that ends without one of these, fails the turn with `upstream_error`. After that point, a limit, a timeout or an error event only ends the stream, and the turn is committed.
 
-A delta stream that fails sends one `data: {"error": {"code": "...", "message": "upstream stream failed"}}` event, then ends with a transport error and no `delta.done`. The session keeps its last committed turn, and the client can retry at once.
+A delta stream that fails sends one `data: {"error": {"code": "...", "message": "upstream stream failed"}}` event, then ends with a transport error and no `delta.done`. If the provider sent an error event, `error` can also have `provider_code`, `provider_type` and `type`, so that the client can stop on a billing error. See "Errors" in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). The session keeps its last committed turn, and the client can retry at once.
 
 A second request for a session with an active turn waits up to 10 s. Then the proxy serves it from the last committed turn, but does not store the result: `delta.done` has `prefix_len` 0, and the client sends its full history on the next turn.
 

@@ -2,6 +2,40 @@
 
 Notable changes to `delta-proxy`. Versions follow semver.
 
+## Unreleased
+
+### Added
+
+- The proxy forwards the client headers to the upstream, on the delta and the passthrough route. Before, only `Authorization` went upstream. So `User-Agent`, `x-api-key`, `x-org-id`, `x-opencode-*`, `http-referer` and `x-title` now arrive, and a header with more than one value keeps its order. A value that is not ASCII is forwarded byte for byte.
+- Some headers are never forwarded: hop-by-hop and framing headers, each header that `Connection` names, `x-delta-*`, `x-proxy-*`, `cookie`, `origin`, `referer`, and the headers of proxies and browsers (`cf-*`, `cdn-loop`, `x-forwarded-*`, `via`, `sec-fetch-*`, `sec-ch-ua*` and others). The `cf-aig-*` headers of Cloudflare AI Gateway are forwarded. The README has the full list.
+- `header_deny_patterns` (`HEADER_DENY_PATTERNS`): regular expressions for more header names that the proxy must not forward. A pattern must match the full name, and case is ignored. An invalid pattern refuses to start.
+- 400 `bad_headers`: a second `Authorization`, a `Connection` header that is invalid or names a protected header, an auth header that is not ASCII, or a header over a limit. The limits are 32 KiB for the value of an auth header, 8 KiB for any other value, 64 forwarded headers, and 64 KiB for all of them. `Authorization` does not count in the last two.
+- The SSE error event of a delta stream has `provider_code`, `provider_type` and `type` when the provider sent an error event with a usable code or type. Before, the client saw only `upstream_error`, so it could retry a billing error with no limit. `code` and `message` did not change.
+
+### Changed
+
+- The tenant id also covers `api-key`, `cf-aig-authorization`, `chatgpt-account-id`, `helicone-auth`, `ocp-apim-subscription-key`, `openai-organization`, `openai-project`, `x-anthropic-organization-id`, `x-api-key`, `x-goog-api-key`, `x-litellm-api-key`, `x-org-id`, `x-portkey-api-key` and `x-xai-token-auth`, when they are forwarded. Two clients with different values cannot share a session or an image.
+- `UPSTREAM_KEY` is not used when the client sends `api-key`, `ocp-apim-subscription-key`, `x-api-key`, `x-goog-api-key`, `x-litellm-api-key` or `x-xai-token-auth`.
+- `UPSTREAM_KEY` is also not used when the client sends a gateway header: any name that starts with `cf-aig-`, `helicone-`, `x-headroom-` or `x-portkey-`. Such a header can tell the gateway to send the key to another host. For the same reason, the proxy then removes a user and password from `UPSTREAM_URL`. The tenant id does not change. The headers are still forwarded.
+- The proxy always sends `Accept-Encoding: identity` to the upstream.
+- A request with two `X-Delta-Proxy-Key` headers gets 401, and one with two `X-Delta-Upstream` headers gets 400 `bad_upstream`. Before, the first value was used.
+- The delta route forwards an SSE line only when it is complete. A `data:` line with cut JSON waits for the end of its event. An event with cut JSON fails the turn with `upstream_error`, or only ends the stream if the reply is already complete.
+
+### Security
+
+- The message of an upstream error is redacted before it is cut to 1 KiB. Before, the start of a key at the cut could stay in the message.
+- The redaction also covers `Basic` credentials, a scheme in any case (`bearer`), the other auth headers, and the user, password and query values of the upstream URL. An error code that contains a credential, or 8 or more bytes of one, or that does not look like an error code, becomes `upstream_error`. Values shorter than 8 bytes are not redacted.
+- An SSE error event that arrived in more than one part could reach the client in part, with the message of the provider and no redaction. The proxy now holds an incomplete line back. It also finds an error event with its JSON over more than one `data:` line, and does not forward an error event that the end of the body cuts.
+
+### Upgrade notes
+
+- No config change is necessary. For a client that sends only `Authorization`, the tenant id is the same, and its sessions on disk stay valid.
+- A client that already sends one of the tenant headers above gets a new tenant id. Each of its open sessions gets 409 `session_unknown` and sends its full history again once.
+- A client that sends gateway headers and relies on `UPSTREAM_KEY` must now send the provider key itself, in `Authorization`. Without it, the upstream usually answers 401.
+- With a user and password in `UPSTREAM_URL`, a client that sends gateway headers and no `Authorization` no longer sends these credentials. An upstream that needs them answers 401.
+- A provider that sends invalid SSE can now fail a turn that completed in 0.2.3. This applies to a raw newline inside a JSON string, and to JSON over more than one line with `data:` only on the first line. If such an event comes before the reply is complete, the turn fails with `upstream_error` and is not stored. In 0.2.3 the turn completed, but the text of that event was not in the stored reply. A retry fails again if the provider sends the same form.
+- The upstream now sees the real `User-Agent` and the other headers of the client. To stop a header, add it to `header_deny_patterns`.
+
 ## 0.2.3 - 2026-12-24
 
 ### Changed

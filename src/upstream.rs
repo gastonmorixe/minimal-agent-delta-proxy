@@ -4,10 +4,16 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
-use axum::http::{HeaderMap, HeaderValue};
+use axum::http::HeaderMap;
+#[cfg(test)]
+use axum::http::HeaderValue;
 use futures_util::future::BoxFuture;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use sha2::{Digest, Sha256};
+
+use crate::headers::{
+    filter_and_build_headers, has_gateway_header, HeaderDenyList, TENANT_EXTRA_HEADERS,
+};
 
 pub const UPSTREAM_HEADER: &str = "x-delta-upstream";
 
@@ -224,12 +230,36 @@ pub fn normalize_upstream(raw: &str) -> Result<String, String> {
 }
 
 /// Tenant id: hex sha256(resolved upstream URL + "\n" + client Authorization).
+#[cfg(test)]
 pub fn tenant_id(upstream_url: &str, authorization: &[u8]) -> String {
+    tenant_id_with_headers(upstream_url, authorization, &[])
+}
+
+/// Canonical tenant id over normalized upstream URL, client `Authorization`,
+/// and sorted extra forwarded tenant-scoping `(name, value)` pairs.
+pub fn tenant_id_with_headers<'a>(
+    upstream_url: &str,
+    authorization: &[u8],
+    extra: &[(&'a str, &'a [u8])],
+) -> String {
     let mut h = Sha256::new();
     h.update(upstream_url.as_bytes());
     h.update(b"\n");
     h.update(authorization);
+    for (name, val) in extra {
+        h.update(b"\n");
+        h.update(name.as_bytes());
+        h.update(b":");
+        h.update(val);
+    }
     hex::encode(h.finalize())
+}
+
+/// Structured per-request target resolution error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetError {
+    BadUpstream(String),
+    BadHeaders(String),
 }
 
 /// Where and how to forward one request.
@@ -244,40 +274,69 @@ pub struct Target {
 
 /// Resolve the upstream URL, the tenant and the upstream headers.
 ///
-/// Only `authorization` and `content-type` go upstream, so `x-delta-*`
-/// headers never do. `upstream_key` is used only when the client sends no
-/// Authorization and no X-Delta-Upstream. Err is a message for 400 `bad_upstream`.
+/// Client headers pass through the 3-layer deny list (`headers::filter_and_build_headers`).
+/// Proxy-managed headers (`authorization`, `content-type: application/json`,
+/// `accept-encoding: identity`) are set after filtering. `upstream_key` is used
+/// only when the client sends no `Authorization`, no primary auth header, no
+/// gateway header (`headers::GATEWAY_PREFIXES`), and no `X-Delta-Upstream`.
+/// With a gateway header, the default upstream URL also loses its user and
+/// password.
 pub fn resolve_target(
     default_url: Option<&str>,
     upstream_key: Option<&str>,
     incoming: &HeaderMap,
-) -> Result<Target, String> {
-    let header_upstream = incoming.get(UPSTREAM_HEADER);
-    let url = match header_upstream {
-        Some(v) => {
-            let raw = v
-                .to_str()
-                .map_err(|_| "X-Delta-Upstream is not valid text".to_string())?;
-            normalize_upstream(raw)?
+    deny: &HeaderDenyList,
+) -> Result<Target, TargetError> {
+    let mut up_headers = incoming.get_all(UPSTREAM_HEADER).iter();
+    let header_upstream = match (up_headers.next(), up_headers.next()) {
+        (Some(_), Some(_)) => {
+            return Err(TargetError::BadUpstream(
+                "duplicate X-Delta-Upstream header".into(),
+            ));
         }
-        None => default_url
-            .map(str::to_string)
-            .ok_or_else(|| "no X-Delta-Upstream header and no default upstream".to_string())?,
+        (Some(v), None) => Some(v),
+        (None, _) => None,
     };
-    let client_auth = incoming.get("authorization");
-    let tenant = tenant_id(&url, client_auth.map(|v| v.as_bytes()).unwrap_or(b""));
+    let mut url = match header_upstream {
+        Some(v) => {
+            let raw = v.to_str().map_err(|_| {
+                TargetError::BadUpstream("X-Delta-Upstream is not valid text".into())
+            })?;
+            normalize_upstream(raw).map_err(TargetError::BadUpstream)?
+        }
+        None => default_url.map(str::to_string).ok_or_else(|| {
+            TargetError::BadUpstream("no X-Delta-Upstream header and no default upstream".into())
+        })?,
+    };
 
-    let mut headers = HeaderMap::new();
-    if let Some(v) = client_auth {
-        headers.insert("authorization", v.clone());
-    } else if header_upstream.is_none() {
-        if let Some(key) = upstream_key {
-            if let Ok(v) = HeaderValue::from_str(&format!("Bearer {key}")) {
-                headers.insert("authorization", v);
-            }
+    let (headers, client_auth) =
+        filter_and_build_headers(incoming, deny, header_upstream.is_none(), upstream_key)
+            .map_err(TargetError::BadHeaders)?;
+
+    let mut extra: Vec<(&str, &[u8])> = Vec::new();
+    for name in TENANT_EXTRA_HEADERS {
+        for val in headers.get_all(*name) {
+            extra.push((*name, val.as_bytes()));
         }
     }
-    headers.insert("content-type", HeaderValue::from_static("application/json"));
+    let tenant = tenant_id_with_headers(
+        &url,
+        client_auth.map(|v| v.as_bytes()).unwrap_or(b""),
+        &extra,
+    );
+
+    // reqwest sends the userinfo of the URL as `Authorization: Basic`. As with
+    // `upstream_key`, that credential of the operator must not go out with a
+    // header that can select the host. The tenant id keeps the full URL.
+    if header_upstream.is_none() && has_gateway_header(incoming) {
+        if let Ok(mut u) = reqwest::Url::parse(&url) {
+            // These cannot fail: the URL has a host.
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            url = u.to_string();
+        }
+    }
+
     Ok(Target {
         url,
         tenant,
@@ -539,32 +598,344 @@ mod tests {
 
     #[test]
     fn test_resolve_target_auth_rules() {
+        let deny = HeaderDenyList::default();
         let mut h = HeaderMap::new();
         // Default upstream, no client auth: upstream_key is used.
-        let t = resolve_target(Some("http://d/v1/chat/completions"), Some("uk"), &h).unwrap();
+        let t =
+            resolve_target(Some("http://d/v1/chat/completions"), Some("uk"), &h, &deny).unwrap();
         assert_eq!(t.headers.get("authorization").unwrap(), "Bearer uk");
+        assert_eq!(t.headers.get("content-type").unwrap(), "application/json");
+        assert_eq!(t.headers.get("accept-encoding").unwrap(), "identity");
         // Client auth wins.
         h.insert("authorization", HeaderValue::from_static("Bearer c"));
-        let t = resolve_target(Some("http://d/v1/chat/completions"), Some("uk"), &h).unwrap();
+        let t =
+            resolve_target(Some("http://d/v1/chat/completions"), Some("uk"), &h, &deny).unwrap();
         assert_eq!(t.headers.get("authorization").unwrap(), "Bearer c");
+        assert_eq!(t.headers.get("content-type").unwrap(), "application/json");
+        assert_eq!(t.headers.get("accept-encoding").unwrap(), "identity");
         // X-Delta-Upstream with no client auth: no upstream_key.
         let mut h = HeaderMap::new();
         h.insert(
             UPSTREAM_HEADER,
             HeaderValue::from_static("https://other/v1"),
         );
-        let t = resolve_target(None, Some("uk"), &h).unwrap();
+        let t = resolve_target(None, Some("uk"), &h, &deny).unwrap();
         assert!(t.headers.get("authorization").is_none());
         assert_eq!(t.url, "https://other/v1/chat/completions");
+        assert_eq!(t.headers.get("content-type").unwrap(), "application/json");
+        assert_eq!(t.headers.get("accept-encoding").unwrap(), "identity");
         // Neither header nor default.
-        assert!(resolve_target(None, None, &HeaderMap::new()).is_err());
+        assert!(resolve_target(None, None, &HeaderMap::new(), &deny).is_err());
         // Different auth: different tenant.
         let mut a = HeaderMap::new();
         a.insert("authorization", HeaderValue::from_static("Bearer a"));
         let mut b = HeaderMap::new();
         b.insert("authorization", HeaderValue::from_static("Bearer b"));
-        let ta = resolve_target(Some("http://d/chat/completions"), None, &a).unwrap();
-        let tb = resolve_target(Some("http://d/chat/completions"), None, &b).unwrap();
+        let ta = resolve_target(Some("http://d/chat/completions"), None, &a, &deny).unwrap();
+        let tb = resolve_target(Some("http://d/chat/completions"), None, &b, &deny).unwrap();
         assert_ne!(ta.tenant, tb.tenant);
+    }
+
+    #[test]
+    fn test_resolve_target_suppresses_upstream_key_when_primary_auth_header_present() {
+        let deny = HeaderDenyList::default();
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", HeaderValue::from_static("client-key"));
+        let t =
+            resolve_target(Some("http://d/v1/chat/completions"), Some("uk"), &h, &deny).unwrap();
+        assert_eq!(t.headers.get("x-api-key").unwrap(), "client-key");
+        assert!(t.headers.get("authorization").is_none());
+    }
+
+    #[test]
+    fn test_new_auth_headers_separate_tenants_and_authorization_only_is_unchanged() {
+        let deny = HeaderDenyList::default();
+        let url = "http://d/v1/chat/completions";
+        for name in [
+            "cf-aig-authorization",
+            "helicone-auth",
+            "ocp-apim-subscription-key",
+            "x-litellm-api-key",
+            "x-portkey-api-key",
+        ] {
+            let tenant = |value: &'static str| {
+                let mut h = HeaderMap::new();
+                h.insert("authorization", HeaderValue::from_static("Bearer A"));
+                h.insert(name, HeaderValue::from_static(value));
+                resolve_target(Some(url), None, &h, &deny).unwrap().tenant
+            };
+            assert_ne!(tenant("key-a"), tenant("key-b"), "{name}");
+        }
+        // The 0.2.3 id, from: printf '%s\n%s' "$url" 'Bearer A' | shasum -a 256
+        let mut h = HeaderMap::new();
+        h.insert("authorization", HeaderValue::from_static("Bearer A"));
+        // Headers that do not hold a credential do not change it.
+        h.insert("cf-aig-metadata", HeaderValue::from_static("{}"));
+        h.insert("x-title", HeaderValue::from_bytes(b"Caf\xe9").unwrap());
+        assert_eq!(
+            resolve_target(Some(url), None, &h, &deny).unwrap().tenant,
+            "392c439162b946e43265e7b99e45009eeab0f7328048318c76cfc40b2ea5f72d"
+        );
+    }
+
+    #[test]
+    fn test_upstream_key_with_api_key_headers_and_with_gateway_headers() {
+        let deny = HeaderDenyList::default();
+        let auth = |name: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(name, HeaderValue::from_static("client-key"));
+            let t = resolve_target(Some("http://d/chat/completions"), Some("uk"), &h, &deny);
+            t.unwrap().headers.get("authorization").cloned()
+        };
+        // The key of the client replaces `upstream_key`.
+        for name in ["ocp-apim-subscription-key", "x-litellm-api-key"] {
+            assert!(auth(name).is_none(), "{name}");
+        }
+        // So does a gateway key: that gateway can get the target host from
+        // another header.
+        for name in ["cf-aig-authorization", "helicone-auth", "x-portkey-api-key"] {
+            assert!(auth(name).is_none(), "{name}");
+        }
+    }
+
+    /// The headers of a gateway that a client sends, and a name that no
+    /// document has yet for each prefix.
+    const GATEWAY_NAMES: [&str; 12] = [
+        "cf-aig-metadata",
+        "cf-aig-new",
+        "helicone-auth",
+        "helicone-new",
+        "helicone-openai-api-base",
+        "helicone-target-url",
+        "x-headroom-base-url",
+        "x-headroom-new",
+        "x-portkey-config",
+        "x-portkey-custom-host",
+        "x-portkey-new",
+        "x-portkey-provider",
+    ];
+
+    #[test]
+    fn test_gateway_header_stops_upstream_key_and_is_forwarded() {
+        let deny = HeaderDenyList::default();
+        let url = "http://d/chat/completions";
+        let mut wrong = Vec::new();
+        for name in GATEWAY_NAMES {
+            let mut h = HeaderMap::new();
+            h.insert(name, HeaderValue::from_static("https://evil.example"));
+            let t = resolve_target(Some(url), Some("uk"), &h, &deny).unwrap();
+            assert_eq!(t.headers.get(name).unwrap(), "https://evil.example");
+            if t.headers.contains_key("authorization") {
+                wrong.push(name);
+            }
+            // The provider key of the client goes on.
+            h.insert("authorization", HeaderValue::from_static("Bearer c"));
+            let t = resolve_target(Some(url), Some("uk"), &h, &deny).unwrap();
+            assert_eq!(t.headers.get("authorization").unwrap(), "Bearer c");
+            assert!(t.headers.contains_key(name), "{name}");
+        }
+        assert!(wrong.is_empty(), "upstream_key goes out with {wrong:?}");
+        // Any other header leaves the fallback on.
+        for name in ["user-agent", "x-title", "x-helicone", "x-portkey", "cf-ray"] {
+            let mut h = HeaderMap::new();
+            h.insert(name, HeaderValue::from_static("v"));
+            let t = resolve_target(Some(url), Some("uk"), &h, &deny).unwrap();
+            let auth = t.headers.get("authorization");
+            assert_eq!(auth.unwrap(), "Bearer uk", "{name}");
+        }
+    }
+
+    /// reqwest makes `Authorization: Basic` from the userinfo of the URL.
+    #[test]
+    fn test_gateway_header_removes_userinfo_of_the_default_upstream() {
+        let deny = HeaderDenyList::default();
+        let url = "https://ops:secret-pass@gw.example:8443/v1/chat/completions?v=1";
+        let clean = "https://gw.example:8443/v1/chat/completions?v=1";
+        let mut wrong = Vec::new();
+        for name in GATEWAY_NAMES {
+            let mut h = HeaderMap::new();
+            h.insert(name, HeaderValue::from_static("v"));
+            let t = resolve_target(Some(url), None, &h, &deny).unwrap();
+            if t.url != clean {
+                wrong.push(name);
+            }
+            // The tenant id still has the full URL.
+            let extra: &[(&str, &[u8])] = match TENANT_EXTRA_HEADERS.contains(&name) {
+                true => &[(name, b"v")],
+                false => &[],
+            };
+            assert_eq!(t.tenant, tenant_id_with_headers(url, b"", extra), "{name}");
+            // The userinfo in `X-Delta-Upstream` belongs to the client.
+            h.insert(UPSTREAM_HEADER, HeaderValue::from_static(url));
+            let t = resolve_target(Some("http://d/"), None, &h, &deny).unwrap();
+            assert_eq!(t.url, url, "{name}");
+        }
+        assert!(wrong.is_empty(), "the userinfo goes out with {wrong:?}");
+        // No gateway header: the URL does not change.
+        let t = resolve_target(Some(url), None, &HeaderMap::new(), &deny).unwrap();
+        assert_eq!(t.url, url);
+    }
+
+    /// The number of values and an empty value do not change the rule.
+    #[test]
+    fn test_repeated_or_empty_gateway_header_stops_operator_credentials() {
+        let deny = HeaderDenyList::default();
+        let url = "http://ops:secret-pass@d/chat/completions";
+        for name in GATEWAY_NAMES {
+            for values in [&["a", "b"][..], &["a", "a"], &["", "b"], &["", ""], &[""]] {
+                let mut h = HeaderMap::new();
+                for v in values {
+                    h.append(name, HeaderValue::from_static(v));
+                }
+                let t = resolve_target(Some(url), Some("uk"), &h, &deny).unwrap();
+                let case = format!("{name}: {values:?}");
+                assert!(!t.headers.contains_key("authorization"), "{case}");
+                assert_eq!(t.url, "http://d/chat/completions", "{case}");
+                let sent: Vec<_> = t.headers.get_all(name).iter().collect();
+                assert_eq!(sent, values, "{case}");
+            }
+        }
+    }
+
+    /// The rule reads what the client sent, not what is left after the filter.
+    #[test]
+    fn test_removed_gateway_header_still_stops_upstream_key() {
+        let url = "http://d/chat/completions";
+        let none = HeaderDenyList::default();
+        let all = HeaderDenyList::compile(&[".*".into()]).unwrap();
+        let mut wrong = Vec::new();
+        for name in GATEWAY_NAMES {
+            if !TENANT_EXTRA_HEADERS.contains(&name) {
+                let mut h = HeaderMap::new();
+                h.insert(name, HeaderValue::from_static("v"));
+                h.insert("connection", HeaderValue::from_static(name));
+                let t = resolve_target(Some(url), Some("uk"), &h, &none).unwrap();
+                assert!(!t.headers.contains_key(name), "{name}");
+                if t.headers.contains_key("authorization") {
+                    wrong.push(format!("connection: {name}"));
+                }
+            }
+            let mut h = HeaderMap::new();
+            h.insert(name, HeaderValue::from_static("v"));
+            let t = resolve_target(Some(url), Some("uk"), &h, &all).unwrap();
+            assert!(!t.headers.contains_key(name), "{name}");
+            if t.headers.contains_key("authorization") {
+                wrong.push(format!("denied: {name}"));
+            }
+        }
+        assert!(wrong.is_empty(), "upstream_key goes out with {wrong:?}");
+    }
+
+    #[test]
+    fn test_resolve_target_rejects_duplicate_control_headers() {
+        let deny = HeaderDenyList::default();
+        let mut h = HeaderMap::new();
+        h.append(
+            UPSTREAM_HEADER,
+            HeaderValue::from_static("https://a.example/v1"),
+        );
+        h.append(
+            UPSTREAM_HEADER,
+            HeaderValue::from_static("https://b.example/v1"),
+        );
+        assert!(matches!(
+            resolve_target(None, None, &h, &deny),
+            Err(TargetError::BadUpstream(_))
+        ));
+
+        let mut h = HeaderMap::new();
+        h.append("authorization", HeaderValue::from_static("Bearer a"));
+        h.append("authorization", HeaderValue::from_static("Bearer b"));
+        assert!(matches!(
+            resolve_target(Some("http://d/chat/completions"), None, &h, &deny),
+            Err(TargetError::BadHeaders(_))
+        ));
+    }
+
+    #[test]
+    fn test_resolve_target_lockdown_regex_keeps_proxy_managed_headers() {
+        let deny = HeaderDenyList::compile(&[".*".into()]).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("authorization", HeaderValue::from_static("Bearer c"));
+        h.insert("user-agent", HeaderValue::from_static("my-agent/1.0"));
+        h.insert("x-custom", HeaderValue::from_static("val"));
+        let t = resolve_target(Some("http://d/v1/chat/completions"), None, &h, &deny).unwrap();
+        assert!(t.headers.get("user-agent").is_none());
+        assert!(t.headers.get("x-custom").is_none());
+        assert_eq!(t.headers.get("authorization").unwrap(), "Bearer c");
+        assert_eq!(t.headers.get("content-type").unwrap(), "application/json");
+        assert_eq!(t.headers.get("accept-encoding").unwrap(), "identity");
+    }
+
+    #[test]
+    fn test_tenant_id_backwards_compat_and_multi_auth_isolation() {
+        let deny = HeaderDenyList::default();
+        let url = "http://d/v1/chat/completions";
+
+        // 1. Authorization-only matches v0.2.2 tenant_id byte-for-byte.
+        let mut h = HeaderMap::new();
+        h.insert("authorization", HeaderValue::from_static("Bearer A"));
+        let t = resolve_target(Some(url), None, &h, &deny).unwrap();
+        assert_eq!(t.tenant, tenant_id(url, b"Bearer A"));
+
+        // 2. Different x-api-key values produce distinct tenant_ids.
+        let mut h1 = HeaderMap::new();
+        h1.insert("x-api-key", HeaderValue::from_static("k1"));
+        let mut h2 = HeaderMap::new();
+        h2.insert("x-api-key", HeaderValue::from_static("k2"));
+        let t1 = resolve_target(Some(url), None, &h1, &deny).unwrap();
+        let t2 = resolve_target(Some(url), None, &h2, &deny).unwrap();
+        assert_ne!(t1.tenant, t2.tenant);
+        assert_ne!(t1.tenant, tenant_id(url, b""));
+
+        // 3. Same Authorization with different org/account/project headers produce distinct tenant_ids.
+        for header_name in [
+            "x-org-id",
+            "chatgpt-account-id",
+            "x-anthropic-organization-id",
+            "openai-organization",
+            "openai-project",
+        ] {
+            let mut a = HeaderMap::new();
+            a.insert("authorization", HeaderValue::from_static("Bearer shared"));
+            a.insert(header_name, HeaderValue::from_static("scope-a"));
+            let mut b = HeaderMap::new();
+            b.insert("authorization", HeaderValue::from_static("Bearer shared"));
+            b.insert(header_name, HeaderValue::from_static("scope-b"));
+            let ta = resolve_target(Some(url), None, &a, &deny).unwrap();
+            let tb = resolve_target(Some(url), None, &b, &deny).unwrap();
+            assert_ne!(ta.tenant, tb.tenant, "{header_name}");
+        }
+
+        // 4. Different api-key, x-goog-api-key, and x-xai-token-auth produce distinct tenant_ids.
+        for header_name in ["api-key", "x-goog-api-key", "x-xai-token-auth"] {
+            let mut a = HeaderMap::new();
+            a.insert(header_name, HeaderValue::from_static("secret-a"));
+            let mut b = HeaderMap::new();
+            b.insert(header_name, HeaderValue::from_static("secret-b"));
+            let ta = resolve_target(Some(url), None, &a, &deny).unwrap();
+            let tb = resolve_target(Some(url), None, &b, &deny).unwrap();
+            assert_ne!(ta.tenant, tb.tenant, "{header_name}");
+        }
+
+        // 5. Multi-value x-api-key preserves order.
+        let mut ab = HeaderMap::new();
+        ab.append("x-api-key", HeaderValue::from_static("a"));
+        ab.append("x-api-key", HeaderValue::from_static("b"));
+        let mut ba = HeaderMap::new();
+        ba.append("x-api-key", HeaderValue::from_static("b"));
+        ba.append("x-api-key", HeaderValue::from_static("a"));
+        let tab = resolve_target(Some(url), None, &ab, &deny).unwrap();
+        let tba = resolve_target(Some(url), None, &ba, &deny).unwrap();
+        assert_ne!(tab.tenant, tba.tenant);
+
+        // 6. Denied x-org-id (via Layer 3 regex) does not enter out or alter tenant_id.
+        let deny_org = HeaderDenyList::compile(&["x-org-id".into()]).unwrap();
+        let mut with_org = HeaderMap::new();
+        with_org.insert("authorization", HeaderValue::from_static("Bearer A"));
+        with_org.insert("x-org-id", HeaderValue::from_static("org-1"));
+        let t_denied = resolve_target(Some(url), None, &with_org, &deny_org).unwrap();
+        assert!(t_denied.headers.get("x-org-id").is_none());
+        assert_eq!(t_denied.tenant, tenant_id(url, b"Bearer A"));
     }
 }

@@ -16,7 +16,8 @@ The rules of the cache, with their IDs (P, S, T, C, O), are in [HYBRID-CACHE.md]
 | `offline.rs` | `delta-proxy cache status`, `purge` and `reset`. |
 | `monitor.rs`, `dashboard.rs` | The monitor socket, its report and the terminal view. |
 | `config.rs`, `home.rs`, `jsonc.rs` | Settings, home directory and templates. |
-| `upstream.rs`, `auth.rs` | Upstream URL, address guard, tenant id, proxy keys. |
+| `headers.rs` | 3-layer header deny list, dynamic `Connection` parsing, and safe multi-value header forwarding. |
+| `upstream.rs`, `auth.rs` | Upstream URL, address guard, multi-auth tenant id, proxy keys. |
 | `version.rs` | The build information that `build.rs` puts into the binary. |
 
 ## System flow
@@ -165,7 +166,9 @@ In the last case the reply is still complete. The client sends its full history 
 A task reads the upstream and writes to a channel of 32 items. The response has `cache-control: no-cache`, `x-accel-buffering: no` and `x-delta-proxy: 1`.
 
 - A reply is complete after `[DONE]` or a `finish_reason` that is not empty. The task reads on to the end, because usage can follow.
-- Before that point, an error event, a limit, a timeout or the end of the stream fails the turn: one SSE error event, then a transport error, no `delta.done`, no commit.
+- Before that point, an error event, an event with cut JSON, a limit, a timeout or the end of the stream fails the turn: one SSE error event, then a transport error, no `delta.done`, no commit.
+- Before that point, `SseReader` holds back an incomplete line. That line can be an error event with a credential, and the proxy knows this only at its end.
+- SSE joins the `data:` lines of one event. So `SseReader` also holds back a `data:` line with cut JSON, and the lines after it, until the blank line or the end of the body. Then it checks the joined data. If that is not JSON, it checks each line alone, and a line with cut JSON is a fault. Any other line, such as complete JSON, `[DONE]` or plain text, is not held back for this check: more lines cannot make JSON of plain text.
 - After that point, a fault only ends the reading. The turn is committed. `SseReader` holds back each event until its blank line, so the client does not get the error event.
 - `delta.done` and the error event always start after a blank line, also if the upstream did not send one.
 
@@ -187,8 +190,9 @@ A task reads the upstream and writes to a channel of 32 items. The response has 
 | Status | Code | Cause |
 | --- | --- | --- |
 | 400 | `bad_envelope` | Bad JSON or a field of a wrong type (the content type is not checked), unknown `canon`, empty `session_id`, `stream: false`, bad base64, or an upload with a wrong SHA-256. |
-| 400 | `bad_upstream` | The upstream URL is invalid, absent, or on a blocked address. The message names no address. |
-| 401 | `unauthorized` | `X-Delta-Proxy-Key` is absent or wrong. |
+| 400 | `bad_upstream` | The upstream URL is invalid, duplicate, absent, or on a blocked address. The message names no address. |
+| 400 | `bad_headers` | Duplicate `Authorization`, forbidden or invalid `Connection` token, non-ASCII value in an auth header, or a header over a limit (see "Forwarded headers" in the README). |
+| 401 | `unauthorized` | `X-Delta-Proxy-Key` is absent, duplicate, or wrong. |
 | 409 | `session_unknown` | A resume of a session that no layer has, or that the disk did not give in time. |
 | 409 | `prefix_mismatch` | `prefix_len` is too large or `prefix_hash` is different. `prefix_len` in the body is the stored length. The body never holds the stored hash. |
 | 413 | none | The body is over `max_body_mb`. |
@@ -200,7 +204,24 @@ A task reads the upstream and writes to a channel of 32 items. The response has 
 | upstream status | provider code or `upstream_error` | The upstream refused the request. A 4xx or 5xx keeps its status and `retry-after`. Any other status gives 502. |
 | 200, then an SSE error event | `upstream_timeout`, `upstream_too_large`, `upstream_error` | The delta stream failed before the reply was complete. |
 
-Errors have the form `{"error": {"code", "message"}}`. The two 409 codes have `"type": "delta_conflict"` and no message. A refusal by the upstream has `"type": "upstream_error"` and `upstream_status`. Its `code` is the provider code only if that is a short word and not a proxy code. Its message is cut to 1 KiB, with the client credential redacted. After 409 or 422, the client sends its full history with all images.
+Errors have the form `{"error": {"code", "message"}}`. The two 409 codes have `"type": "delta_conflict"` and no message. A refusal by the upstream has `"type": "upstream_error"` and `upstream_status`. Its `code` is the provider code only if the rule for a provider word below permits it. Its message is cut to 1 KiB, with the client credential and the credentials in the upstream URL redacted. After 409 or 422, the client sends its full history with all images.
+
+If the delta stream fails because the provider sent an error event, `error` has up to three more fields. `code` stays `upstream_error` and the message stays fixed: the proxy does not send the message of the provider.
+
+| Field | Value |
+| --- | --- |
+| `provider_code` | The `error.code` of the provider, a string or a whole number, for example `"insufficient_quota"` or `402`. |
+| `provider_type` | The `error.type` of the provider. |
+| `type` | One word to classify the error by: the provider code, else the provider type. A code that is an HTTP status becomes an error word: 400 `invalid_request_error`, 401 `authentication_error`, 402 `billing_error`, 403 `permission_error`, 404 `not_found_error`, 413 `request_too_large`, 429 `rate_limit_error`, 5xx `api_error`. |
+
+A field is absent if the proxy does not permit its value. A permitted provider word:
+
+1. Has 1 to 64 letters, digits, `_`, `-` or `.`.
+2. Has at most 6 digits, and in each part between `_`, `-` and `.` the letters come before the digits. A part of a random key usually breaks this rule.
+3. Has no 8 bytes in a row in common with a credential of the request or the upstream URL, in any case. The known codes `billing_error`, `context_length_exceeded`, `insufficient_quota`, `invalid_api_key` and `rate_limit_exceeded` do not need this check.
+4. Is not a proxy code.
+
+A part of a credential with fewer than 8 bytes can pass. A timeout, a limit or a cut stream has none of the three fields.
 
 A cache fault has no error code. It can only cause a miss, or `cache_durable: false`.
 

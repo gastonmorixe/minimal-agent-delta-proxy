@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::auth::ProxyKey;
+use crate::headers::HeaderDenyList;
 use crate::home;
 use crate::jsonc::read_jsonc;
 use crate::upstream::{normalize_allowed_host, normalize_upstream};
@@ -172,6 +173,8 @@ pub struct Config {
     /// loopback, private or link-local address. Every other host keeps the
     /// SSRF guard. Default empty.
     pub upstream_allow_private_hosts: Vec<String>,
+    /// Extra regex deny list (Layer 3) for forwarded client header names.
+    pub header_deny: HeaderDenyList,
 }
 
 const KNOWN_CONFIG_FIELDS: &[&str] = &[
@@ -187,6 +190,7 @@ const KNOWN_CONFIG_FIELDS: &[&str] = &[
     "upstream_total_timeout_secs",
     "max_response_mb",
     "upstream_allow_private_hosts",
+    "header_deny_patterns",
     // Removed: known only so that the loader can refuse it with a message.
     "upstream_allow_private",
 ];
@@ -206,6 +210,8 @@ struct FileConfig {
     upstream_total_timeout_secs: Option<u64>,
     max_response_mb: Option<usize>,
     upstream_allow_private_hosts: Option<Vec<String>>,
+    /// Read by `pattern_list`: a serde type error would quote the value.
+    header_deny_patterns: Option<Value>,
     /// Removed key. Any value refuses to start.
     upstream_allow_private: Option<serde_json::Value>,
 }
@@ -312,6 +318,45 @@ fn load_allowed_hosts(
         .collect()
 }
 
+/// The strings of a JSON array. An error names the index, not the value.
+fn pattern_list(name: &str, v: Value) -> Result<Vec<String>, String> {
+    let Value::Array(items) = v else {
+        return Err(format!("{name}: must be an array of strings"));
+    };
+    let item = |(i, v)| match v {
+        Value::String(s) => Ok(s),
+        _ => Err(format!("{name}[{i}]: must be a string")),
+    };
+    items.into_iter().enumerate().map(item).collect()
+}
+
+/// Parse `HEADER_DENY_PATTERNS` from JSON array, newline-separated, or
+/// semicolon-separated format. Never splits on commas (regex quantifiers like `{1,3}`).
+fn parse_header_deny_env(raw: &str) -> Result<Vec<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(v) => return pattern_list("HEADER_DENY_PATTERNS", v),
+            // No header name has a `"`, so this is a broken JSON array.
+            Err(e) if trimmed.contains('"') => {
+                return Err(format!("HEADER_DENY_PATTERNS: invalid JSON array: {e}"));
+            }
+            // A character class, such as `[a-z]-foo`.
+            Err(_) => {}
+        }
+    }
+    let sep = if trimmed.contains('\n') { '\n' } else { ';' };
+    Ok(trimmed
+        .split(sep)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
 /// Build the config for a home dir. Returns the config, the port and notes
 /// for the startup log. Err: refuse to start.
 pub fn load_config(
@@ -382,6 +427,22 @@ pub fn load_config(
             upstream_allow_private_hosts.join(", ")
         ));
     }
+    // Check the file value also when the env var wins.
+    let file_header_deny = match file.header_deny_patterns {
+        Some(v) => pattern_list("header_deny_patterns", v)?,
+        None => Vec::new(),
+    };
+    let raw_header_deny = match env("HEADER_DENY_PATTERNS") {
+        Some(raw) => parse_header_deny_env(&raw)?,
+        None => file_header_deny,
+    };
+    let header_deny = HeaderDenyList::compile(&raw_header_deny)?;
+    if !header_deny.is_empty() {
+        notes.push(format!(
+            "header_deny_patterns: {} custom deny pattern(s) loaded",
+            header_deny.len()
+        ));
+    }
     let proxy_keys = load_proxy_keys(&home::keys_path(home), env)?;
     if proxy_keys.is_empty() {
         notes.push(
@@ -406,6 +467,7 @@ pub fn load_config(
             upstream_total_timeout,
             max_response_bytes,
             upstream_allow_private_hosts,
+            header_deny,
         },
         port,
         notes,
@@ -543,6 +605,7 @@ mod tests {
         assert_eq!(cfg.upstream_total_timeout, Duration::from_secs(15 * 60));
         assert_eq!(cfg.max_response_bytes, 64 * 1024 * 1024);
         assert!(cfg.upstream_allow_private_hosts.is_empty());
+        assert!(cfg.header_deny.is_empty());
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -697,5 +760,184 @@ mod tests {
         assert_eq!(cfg.upstream_total_timeout, Duration::from_secs(60));
         assert_eq!(cfg.max_response_bytes, 2 * 1024 * 1024);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_config_header_deny_patterns_file_and_env_precedence() {
+        let home = test_home("headerdeny");
+        init_home(&home).unwrap();
+
+        // Default is empty.
+        let (cfg, _, _) = load_config(&home, &no_env).unwrap();
+        assert!(cfg.header_deny.is_empty());
+
+        // config.jsonc loads cleanly with no unknown-field warning and emits a startup note.
+        std::fs::write(
+            home::config_path(&home),
+            r#"{"header_deny_patterns": ["x-file-.*"]}"#,
+        )
+        .unwrap();
+        let (cfg, _, notes) = load_config(&home, &no_env).unwrap();
+        assert!(!notes.iter().any(|n| n.contains("unknown")), "{notes:?}");
+        assert!(
+            notes.iter().any(|n| n.contains("header_deny_patterns: 1")),
+            "{notes:?}"
+        );
+        assert!(cfg.header_deny.is_custom_denied("x-file-1"));
+        assert!(!cfg.header_deny.is_custom_denied("x-other"));
+
+        // HEADER_DENY_PATTERNS JSON array wins over config.jsonc and preserves commas in {1,3}.
+        let env = |k: &str| {
+            (k == "HEADER_DENY_PATTERNS").then(|| r#"["x-a-[0-9]{1,3}", "x-b-.*"]"#.to_string())
+        };
+        let (cfg, _, _) = load_config(&home, &env).unwrap();
+        assert_eq!(cfg.header_deny.len(), 2);
+        assert!(cfg.header_deny.is_custom_denied("x-a-42"));
+        assert!(!cfg.header_deny.is_custom_denied("x-a-1234"));
+        assert!(cfg.header_deny.is_custom_denied("x-b-foo"));
+        assert!(!cfg.header_deny.is_custom_denied("x-file-1"));
+
+        // Semicolon list splits on ';' and preserves commas.
+        let env =
+            |k: &str| (k == "HEADER_DENY_PATTERNS").then(|| "x-a-[0-9]{1,3};x-b-.*".to_string());
+        let (cfg, _, _) = load_config(&home, &env).unwrap();
+        assert_eq!(cfg.header_deny.len(), 2);
+        assert!(cfg.header_deny.is_custom_denied("x-a-7"));
+        assert!(cfg.header_deny.is_custom_denied("x-b-bar"));
+
+        // Newline list splits on '\n'.
+        let env = |k: &str| (k == "HEADER_DENY_PATTERNS").then(|| "x-a-.*\nx-b-.*".to_string());
+        let (cfg, _, _) = load_config(&home, &env).unwrap();
+        assert_eq!(cfg.header_deny.len(), 2);
+        assert!(cfg.header_deny.is_custom_denied("x-a-z"));
+        assert!(cfg.header_deny.is_custom_denied("x-b-z"));
+
+        // Character-class regex is NOT misparsed as JSON.
+        let env = |k: &str| (k == "HEADER_DENY_PATTERNS").then(|| "[a-z]+-debug".to_string());
+        let (cfg, _, _) = load_config(&home, &env).unwrap();
+        assert_eq!(cfg.header_deny.len(), 1);
+        assert!(cfg.header_deny.is_custom_denied("app-debug"));
+        assert!(!cfg.header_deny.is_custom_denied("app-prod"));
+
+        // Empty env and "[]" both override config.jsonc to an empty list.
+        for empty in ["", "[]"] {
+            let env = move |k: &str| (k == "HEADER_DENY_PATTERNS").then(|| empty.to_string());
+            let (cfg, _, _) = load_config(&home, &env).unwrap();
+            assert!(cfg.header_deny.is_empty(), "{empty:?}");
+            assert!(!cfg.header_deny.is_custom_denied("x-file-1"));
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_config_header_deny_patterns_fail_closed() {
+        let home = test_home("headerdenybad");
+        init_home(&home).unwrap();
+
+        // Invalid regex in config.jsonc names header_deny_patterns[0].
+        std::fs::write(
+            home::config_path(&home),
+            r#"{"header_deny_patterns": ["[invalid"]}"#,
+        )
+        .unwrap();
+        let err = load_config(&home, &no_env).err().expect("invalid regex");
+        assert!(err.contains("header_deny_patterns[0]"), "{err}");
+
+        // Empty pattern in config.jsonc returns Err.
+        std::fs::write(
+            home::config_path(&home),
+            r#"{"header_deny_patterns": [""]}"#,
+        )
+        .unwrap();
+        assert!(load_config(&home, &no_env).is_err());
+
+        // Non-string array element in config.jsonc returns Err.
+        std::fs::write(
+            home::config_path(&home),
+            r#"{"header_deny_patterns": [123]}"#,
+        )
+        .unwrap();
+        assert!(load_config(&home, &no_env).is_err());
+
+        // Reset valid file to test env errors.
+        std::fs::write(home::config_path(&home), "{}").unwrap();
+
+        // Malformed JSON array in HEADER_DENY_PATTERNS returns Err naming HEADER_DENY_PATTERNS.
+        let env = |k: &str| (k == "HEADER_DENY_PATTERNS").then(|| r#"["x-foo","#.to_string());
+        let err = load_config(&home, &env).err().expect("malformed json");
+        assert!(err.contains("HEADER_DENY_PATTERNS"), "{err}");
+
+        // Empty pattern in JSON env returns Err.
+        let env = |k: &str| (k == "HEADER_DENY_PATTERNS").then(|| r#"[""]"#.to_string());
+        assert!(load_config(&home, &env).is_err());
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_header_deny_env_empty_json_array_with_whitespace() {
+        for empty in ["[]", "[ ]", " [  ] ", "[\n\t]"] {
+            let list = parse_header_deny_env(empty).unwrap();
+            assert!(list.is_empty(), "{empty:?}: {list:?}");
+        }
+    }
+
+    #[test]
+    fn test_header_deny_env_json_array_of_non_strings_fails() {
+        for bad in [
+            "[98765]",
+            "[ 1, 2 ]",
+            "[true]",
+            "[null]",
+            "[[]]",
+            "[{}]",
+            r#"["x-a", 98765]"#,
+        ] {
+            let err = parse_header_deny_env(bad)
+                .err()
+                .unwrap_or_else(|| panic!("{bad} must fail"));
+            assert!(err.contains("HEADER_DENY_PATTERNS"), "{bad}: {err}");
+            assert!(!err.contains("98765"), "no value in the error: {err}");
+        }
+        // The process start fails too.
+        let home = test_home("headerdenynonstring");
+        init_home(&home).unwrap();
+        let env = |k: &str| (k == "HEADER_DENY_PATTERNS").then(|| "[123]".to_string());
+        assert!(load_config(&home, &env).is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_header_deny_file_error_has_no_value() {
+        let home = test_home("headerdenyfilevalue");
+        init_home(&home).unwrap();
+        for (bad, name) in [
+            (r#"["x-a", 98765]"#, "header_deny_patterns[1]"),
+            (r#""98765""#, "header_deny_patterns"),
+        ] {
+            let text = format!(r#"{{"header_deny_patterns": {bad}}}"#);
+            std::fs::write(home::config_path(&home), text).unwrap();
+            // A valid env list does not hide a bad file.
+            let env = |k: &str| (k == "HEADER_DENY_PATTERNS").then(|| "x-b".to_string());
+            for err in [load_config(&home, &no_env), load_config(&home, &env)] {
+                let err = err.err().expect(bad);
+                assert!(err.contains(name), "{bad}: {err}");
+                assert!(!err.contains("98765"), "no value in the error: {err}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_header_deny_env_character_class_stays_a_pattern() {
+        for class in ["[a-z]-foo", "[a-z]+-[0-9]{1,3}", "[0-9]", "[abc]"] {
+            assert_eq!(parse_header_deny_env(class).unwrap(), [class]);
+        }
+        let list = parse_header_deny_env("[a-z]-foo;[0-9]-bar").unwrap();
+        assert_eq!(list, ["[a-z]-foo", "[0-9]-bar"]);
+        let deny = HeaderDenyList::compile(&list).unwrap();
+        assert!(deny.is_custom_denied("q-foo"));
+        assert!(deny.is_custom_denied("7-bar"));
+        assert!(!deny.is_custom_denied("qq-foo"));
     }
 }

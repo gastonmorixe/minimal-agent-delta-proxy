@@ -22,6 +22,9 @@ tokio-stream = "0.1"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 crossterm = "0.29"
 http-body = "1"
+# The decoder that reqwest uses for URL userinfo.
+percent-encoding = "2"
+regex = { version = "1", default-features = false, features = ["std", "perf-literal", "perf-dfa"] }
 
 # The CPU instructions for SHA-256. The crate needs a C compiler, as `ring` does.
 [target.'cfg(target_arch = "aarch64")'.dependencies]

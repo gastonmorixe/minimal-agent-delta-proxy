@@ -14,7 +14,7 @@ pub const CONFIG_TEMPLATE: &str = r#"// delta-proxy config (JSONC: comments and 
 {
   // "port": 8787,                                         // env PORT
   // "default_upstream_url": "https://api.openai.com/v1",  // env UPSTREAM_URL (no default: X-Delta-Upstream is then required)
-  // "upstream_key": "",                                   // env UPSTREAM_KEY (only with no client Authorization and no X-Delta-Upstream)
+  // "upstream_key": "",                                   // env UPSTREAM_KEY (only with no client Authorization, API key or gateway header, and no X-Delta-Upstream)
   // "max_body_mb": 90,                                    // env MAX_BODY_MB
   // "session_ttl_secs": 86400,                            // env SESSION_TTL_SECS
   // "media_ttl_secs": 86400,                              // env MEDIA_TTL_SECS
@@ -29,6 +29,11 @@ pub const CONFIG_TEMPLATE: &str = r#"// delta-proxy config (JSONC: comments and 
   // "upstream_total_timeout_secs": 900,                   // env UPSTREAM_TOTAL_TIMEOUT_SECS (one upstream request, end to end)
   // "max_response_mb": 64,                                // env MAX_RESPONSE_MB (one upstream reply on the delta route)
   // "upstream_allow_private_hosts": [],                  // env UPSTREAM_ALLOW_PRIVATE_HOSTS (comma list: exact host or host:port that may be private)
+  // Extra regex deny list for forwarded client header names (full-name match, ASCII case-insensitive).
+  // All client headers are forwarded, except the names in this list and the names that a Connection header has.
+  // Always denied: connection, keep-alive, proxy-connection, proxy-authenticate, proxy-authorization, proxy-authentication-info, te, trailer, transfer-encoding, upgrade, close, host, content-length, expect, content-encoding, accept-encoding, content-type, x-delta-*, x-proxy-*, forwarded, via, x-forwarded-*, x-real-ip, x-client-ip, true-client-ip, fastly-client-ip, cf-*, cdn-loop, x-envoy-*, cookie, origin, referer, sec-fetch-*, sec-ch-ua*.
+  // Exception: cf-aig-* (Cloudflare AI Gateway) is forwarded. The proxy sets its own content-type and accept-encoding.
+  // "header_deny_patterns": [],                           // env HEADER_DENY_PATTERNS (JSON array, newline, or ';' list)
 }
 "#;
 
@@ -215,6 +220,32 @@ mod tests {
         init_home(&home).unwrap();
         std::fs::remove_file(&link).unwrap();
         std::fs::remove_dir_all(&real).unwrap();
+    }
+
+    /// Each `prefix*` and name that the template says is always denied is denied.
+    #[test]
+    fn test_config_template_names_the_exact_deny_list() {
+        use crate::headers::{is_builtin_privacy_denied, is_builtin_safety_denied};
+        let line = CONFIG_TEMPLATE
+            .lines()
+            .find(|l| l.contains("Always denied:"))
+            .expect("the deny list line");
+        let list = line.split_once("Always denied:").unwrap().1;
+        let list = list.split_once('.').unwrap().0;
+        let names: Vec<&str> = list.split(',').map(str::trim).collect();
+        for name in &names {
+            // `x-` stands for any end of the name.
+            let full = name.replace('*', "x-");
+            assert!(
+                is_builtin_safety_denied(&full) || is_builtin_privacy_denied(&full),
+                "{name} is not denied"
+            );
+        }
+        for name in ["sec-fetch-*", "sec-ch-ua*", "x-envoy-*", "te", "referer"] {
+            assert!(names.contains(&name), "{name} is absent");
+        }
+        assert!(!is_builtin_privacy_denied("sec-gpc"));
+        assert!(CONFIG_TEMPLATE.contains("cf-aig-*"));
     }
 
     #[test]
