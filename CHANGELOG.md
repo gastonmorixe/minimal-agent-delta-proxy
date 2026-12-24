@@ -2,16 +2,19 @@
 
 Notable changes to `delta-proxy`. Versions follow semver.
 
-## Unreleased
+## 0.2.3 - 2026-12-24
 
 ### Changed
 
 - The image touches of a session save use `utimensat` on an open tenant directory descriptor (todo 013). 500 image touches take 5.6 ms at the median instead of 13.1 ms on this Mac (release build). The S6 checks are the same: the tenant path is still `lstat`ed on each touch and must be the same real directory of this user as the descriptor, the file is `fstatat`ed with no symlink, the owner and one link are checked, and a wrong mode is repaired.
-- A session save hashes only the new texts (todo 006). The file format version is now 2: the payload is the texts, then the JSON index, then its length. A version 1 file is a clean miss (S4), so the first save after the upgrade reads each session again. The p95 of a save is 6 to 12 ms for 20 MB of text and 12 to 15 ms for 500 images in a local benchmark, below the 20 ms target. The image touches are not changed (todo 006, part B).
+- A session save hashes only the new texts (todo 006). The file format version is now 2: the payload is the texts, then the JSON index, then its length. A version 1 file is a clean miss (S4). See the upgrade notes. In a local benchmark, before the faster image touches above, the p95 of a save was 6 to 12 ms for 20 MB of text and 12 to 15 ms for 500 images. The target is 20 ms.
 
 ### Upgrade notes
 
-- The store format version is 2. Every session file that v0.2.2 wrote is a version 1 file, which is a clean miss (S4). On the first request after the proxy restarts with this version, each open session sends its full history again once (one full resend), and the proxy rewrites its file in format 2. Image files are not changed. Do not roll back to a version that reads only version 1: it will miss every file this version writes.
+- The version of the session and image files is now 2. Files that v0.2.2 wrote are version 1: the proxy does not read them, and its scan at the start deletes them, sessions and images. On its first request after the upgrade, each open session gets 409 `session_unknown` and sends its full history again once, with its images. No reply is lost, and the next turns are deltas again.
+- `delta-proxy cache status` still shows `format=1`. That is the format of the store directory, which did not change.
+- A rollback to v0.2.2 is safe and has the same cost: v0.2.2 does not read the version 2 files, and each session sends its full history again once.
+- With RAM only, nothing changes: each restart costs one full resend, as before.
 
 ## 0.2.2 - 2026-12-23
 
