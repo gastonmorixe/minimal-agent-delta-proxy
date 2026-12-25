@@ -32,6 +32,15 @@ struct Proxy {
 }
 impl Proxy {
     async fn start(home: &Home, upstream: &str, layers: &str) -> Self {
+        for _ in 0..3 {
+            if let Some(proxy) = Self::try_start(home, upstream, layers).await {
+                return proxy;
+            }
+        }
+        panic!("each free port was taken before the proxy opened it");
+    }
+    /// `None`: another process took the free port before the proxy did.
+    async fn try_start(home: &Home, upstream: &str, layers: &str) -> Option<Self> {
         let addr = TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap()
@@ -57,26 +66,33 @@ impl Proxy {
             .unwrap();
         // Wait for this child's bind, not a health response from another process.
         let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
-        timeout(Duration::from_secs(10), async {
+        let mut said = String::new();
+        let ready = timeout(Duration::from_secs(10), async {
             while let Some(line) = stderr.next_line().await.unwrap() {
                 if line.contains(&format!("listening on http://{addr}")) {
-                    return;
+                    return true;
                 }
                 eprintln!("{line}");
+                said += &format!("{line}\n");
             }
-            panic!("proxy stopped before bind");
+            false
         })
         .await
         .unwrap();
+        if !ready {
+            let taken = said.contains("cannot open port") && said.contains("in use");
+            assert!(taken, "the proxy did not start:\n{said}");
+            return None;
+        }
         tokio::spawn(async move {
             while let Ok(Some(line)) = stderr.next_line().await {
                 eprintln!("{line}");
             }
         });
-        Self {
+        Some(Self {
             child,
             url: format!("http://{addr}/v1/delta/chat/completions"),
-        }
+        })
     }
     async fn send(&self, body: Value) -> Response {
         Client::builder()

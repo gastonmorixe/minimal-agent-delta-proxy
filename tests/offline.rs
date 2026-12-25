@@ -15,7 +15,6 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{BufRead, BufReader, Write},
-    net::TcpListener,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -182,14 +181,17 @@ impl Drop for Proxy {
 fn running_proxy_refuses() {
     let t = Temp::filled("running");
     t.config(RAM);
-    let free = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = free.local_addr().unwrap().port().to_string();
-    drop(free);
     let mut child = t.command();
-    let child = child.env("PORT", port).stderr(Stdio::piped()).spawn();
+    // Port 0: the system gives the proxy a free port, so no other process can take it.
+    let child = child.env("PORT", "0").stderr(Stdio::piped()).spawn();
     let mut proxy = Proxy(child.unwrap());
     let mut log = BufReader::new(proxy.0.stderr.take().unwrap()).lines();
-    assert!(log.any(|l| l.unwrap().contains("listening on")));
+    let mut said = String::new();
+    let ready = log.any(|l| {
+        said += &format!("{}\n", l.unwrap());
+        said.contains("listening on")
+    });
+    assert!(ready, "the proxy did not start:\n{said}");
     // With disk off, the server deletes the store after its start (C3).
     let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while t.files() > 0 && std::time::Instant::now() < end {
@@ -311,7 +313,8 @@ fn failures_stay_pending_and_continue() {
     let block = format!("data.unlink.before=block:{}", t.0.join("go").display());
     let env = [
         ("DELTA_PROXY_FAULT", block.as_str()),
-        ("DELTA_PROXY_CACHE_LIMIT_MS", "500"),
+        // Long enough to record the deletion on a busy machine.
+        ("DELTA_PROXY_CACHE_LIMIT_MS", "3000"),
     ];
     let (code, text) = t.run(&PURGE, &tenant("a"), &env);
     assert_eq!(code, 1);

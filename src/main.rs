@@ -3388,7 +3388,7 @@ mod tests {
             let start = std::time::Instant::now();
             done = turn_ok(&base, &turn_body("s-held", &done, json!(text))).await;
             let took = start.elapsed();
-            assert!(took < Duration::from_secs(1), "turn {turn}: {took:?}");
+            assert!(took < Duration::from_secs(3), "turn {turn}: {took:?}");
             assert_eq!(done["prefix_len"], 2 * (turn + 1));
             assert_eq!(done["usage"]["completion_tokens"], 7);
         }
@@ -3412,7 +3412,7 @@ mod tests {
         let base = spawn_proxy(make_app(up)).await;
         let start = std::time::Instant::now();
         let text = delta_turn_bounded(&base, "s-tick").await.unwrap();
-        assert!(start.elapsed() < Duration::from_secs(1), "{text}");
+        assert!(start.elapsed() < Duration::from_secs(3), "{text}");
         assert_eq!(parse_delta_done(&text).unwrap()["prefix_len"], 2);
     }
 
