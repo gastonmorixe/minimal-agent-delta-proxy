@@ -166,11 +166,11 @@ In the last case the reply is still complete. The client sends its full history 
 
 A task reads the upstream and writes to a channel of 32 items. The response has `cache-control: no-cache`, `x-accel-buffering: no` and `x-delta-proxy: 1`.
 
-- A reply is complete after `[DONE]` or a `finish_reason` that is not empty. The task reads on to the end, because usage can follow.
+- A reply is complete after `[DONE]` or a `finish_reason` that is not empty. The task reads on, because usage can follow: to the end of the stream, but at most 100 ms after `[DONE]`.
 - Before that point, an error event, an event with cut JSON, a limit, a timeout or the end of the stream fails the turn: one SSE error event, then a transport error, no `delta.done`, no commit.
 - Before that point, `SseReader` holds back an incomplete line. That line can be an error event with a credential, and the proxy knows this only at its end.
 - SSE joins the `data:` lines of one event. So `SseReader` also holds back a `data:` line with cut JSON, and the lines after it, until the blank line or the end of the body. Then it checks the joined data. If that is not JSON, it checks each line alone, and a line with cut JSON is a fault. Any other line, such as complete JSON, `[DONE]` or plain text, is not held back for this check: more lines cannot make JSON of plain text.
-- After that point, a fault only ends the reading. The turn is committed. `SseReader` holds back each event until its blank line, so the client does not get the error event.
+- After that point, a fault only ends the reading. The turn is committed. `SseReader` forwards a `data:` line as soon as its content is stored, because the reading can end before the blank line. It holds back all other lines until the blank line of their event, so the client does not get an error event.
 - `delta.done` and the error event always start after a blank line, also if the upstream did not send one.
 
 `AssistantAccumulator` reconstructs the stored assistant message cleanly:

@@ -2,6 +2,17 @@
 
 Notable changes to `delta-proxy`. Versions follow semver.
 
+## Unreleased
+
+### Fixed
+
+- A provider that keeps its connection open after `data: [DONE]` no longer holds back the end of the turn. The proxy waits 100 ms for the provider to close, then it saves the turn and sends `delta.done`. Before, it waited until the connection closed, so the client stopped waiting and could not use the new turn as its prefix.
+- After a complete reply, a `data:` line that the proxy stores is now always sent to the client. Before, if the connection failed after such a line and before the blank line of its event, the stored text had more than the client got.
+
+### Known limits
+
+- A provider that sends a `finish_reason` but no `[DONE]`, and keeps its connection open, still holds back `delta.done` until the connection closes or a timeout ends it.
+
 ## 0.3.0 - 2026-12-24
 
 ### Added

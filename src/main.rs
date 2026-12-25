@@ -841,6 +841,8 @@ struct AssistantAccumulator {
     /// The upstream sent `[DONE]` or a `finish_reason`. A clean EOF alone
     /// can be a cut reply, so only a complete reply is committed.
     complete: bool,
+    /// The upstream sent `[DONE]`.
+    done: bool,
 }
 
 impl AssistantAccumulator {
@@ -970,6 +972,7 @@ fn apply_sse_data(
     }
     if data == "[DONE]" {
         acc.complete = true;
+        acc.done = true;
         return Ok(true);
     }
     let Ok(v) = serde_json::from_str::<Value>(data) else {
@@ -999,6 +1002,10 @@ fn apply_sse_data(
     }
     Ok(true)
 }
+
+/// The wait for the end of the upstream body after `[DONE]`. A client that
+/// missed a `delta.done` waits only 250 ms there, with the save included.
+const DONE_GRACE: Duration = Duration::from_millis(100);
 
 async fn delta(
     State(app): State<Arc<App>>,
@@ -1100,10 +1107,18 @@ async fn delta(
         let mut sse = SseReader::default();
         let mut newlines: u8 = 2;
         let mut total = 0usize;
+        // Set once, so that more bytes after `[DONE]` do not move it.
+        let mut done_end: Option<tokio::time::Instant> = None;
         loop {
+            let grace =
+                tokio::time::sleep_until(done_end.unwrap_or_else(tokio::time::Instant::now));
             let item = tokio::select! {
                 biased;
                 _ = tx.closed() => return progress.fail(),
+                _ = grace, if done_end.is_some() => {
+                    log("the upstream did not close after [DONE]");
+                    break;
+                }
                 item = stream.next() => item,
             };
             let last = item.is_none();
@@ -1140,6 +1155,9 @@ async fn delta(
             }
             if last || read.is_err() {
                 break;
+            }
+            if sse.acc.done {
+                done_end.get_or_insert_with(|| tokio::time::Instant::now() + DONE_GRACE);
             }
         }
         if tx.is_closed() {
@@ -1185,7 +1203,8 @@ type StreamFault = (&'static str, &'static str, Option<Value>);
 /// Reads the SSE lines of a reply. It holds back an incomplete line, and a
 /// `data:` line with cut JSON until the end of its event, because these can be
 /// an error event with a secret. After the reply is complete it holds back each
-/// event until its end, so that an error event is not forwarded (P3).
+/// line that is not in `acc` until the end of its event, so that an error event
+/// is not forwarded (P3).
 #[derive(Default)]
 struct SseReader {
     buf: Vec<u8>,
@@ -1217,16 +1236,16 @@ impl SseReader {
             if end - self.part.unwrap_or(self.line) > MAX_SSE_LINE_BYTES {
                 return Err(LONG_LINE);
             }
-            let open = !self.acc.complete;
-            self.apply(end)?;
+            let stored = self.apply(end)?;
             let blank = self.buf[self.line..end].trim_ascii().is_empty();
             if blank {
                 self.end_event(end)?;
             }
             from = end + 1;
             self.line = from;
-            // The line that completes the reply is good: never hold it back.
-            if blank || open && self.acc.complete {
+            // A line in `acc` is good: never hold it back. The read can end before
+            // the blank line, and the client must have the text that is stored.
+            if blank || stored && self.acc.complete {
                 self.event = from;
             }
         }
@@ -1238,16 +1257,19 @@ impl SseReader {
     /// Apply the current line, which ends at `end`. After a line that sets
     /// `part`, `end_event` applies the lines. Only cut JSON sets it: more lines
     /// cannot make JSON of any other data, and with no blank line between the
-    /// events the text after it would wait for the end of the body.
-    fn apply(&mut self, end: usize) -> Result<(), StreamFault> {
-        if self.part.is_none() {
-            let line = String::from_utf8_lossy(&self.buf[self.line..end]);
-            let known = apply_sse_line(&line, &mut self.usage, &mut self.acc)?;
-            if !known && sse_data(&line).is_some_and(is_cut_json) {
-                self.part = Some(self.line);
-            }
+    /// events the text after it would wait for the end of the body. True: this
+    /// is a `data:` line, and `acc` has it.
+    fn apply(&mut self, end: usize) -> Result<bool, StreamFault> {
+        if self.part.is_some() {
+            return Ok(false);
         }
-        Ok(())
+        let line = String::from_utf8_lossy(&self.buf[self.line..end]);
+        let known = apply_sse_line(&line, &mut self.usage, &mut self.acc)?;
+        let data = sse_data(&line);
+        if !known && data.is_some_and(is_cut_json) {
+            self.part = Some(self.line);
+        }
+        Ok(known && data.is_some())
     }
     /// The end of an event: join its `data:` lines from `part` on, as an SSE
     /// client does. If that is not JSON, apply each line alone. A line that is
@@ -3333,6 +3355,118 @@ mod tests {
             assert!(text.contains("\"x\""), "{text}");
             assert_eq!(parse_delta_done(&text).unwrap()["prefix_len"], 2);
         }
+    }
+
+    const DONE: &str = "data: [DONE]\n\n";
+
+    /// Replies with `first`, then keeps the connection open. Also the requests.
+    async fn spawn_held_upstream(first: String) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let up = Router::new().fallback(move |axum::Json(body): axum::Json<Value>| {
+            let (seen, first) = (seen2.clone(), Bytes::from(first.clone()));
+            async move {
+                seen.lock().await.push(body);
+                let head = futures_util::stream::iter([Ok::<_, std::io::Error>(first)]);
+                Body::from_stream(head.chain(futures_util::stream::pending()))
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, up).await.unwrap() });
+        (format!("http://{addr}/v1/chat/completions"), seen)
+    }
+
+    /// Todo 014: the upstream keeps the connection open after `[DONE]`.
+    #[tokio::test]
+    async fn held_socket_after_done_commits_and_the_next_turn_is_a_delta() {
+        let usage = "data: {\"choices\":[],\"usage\":{\"completion_tokens\":7}}\n\n";
+        let (up, seen) = spawn_held_upstream(format!("{CHUNK}{FINISH}{usage}{DONE}")).await;
+        let base = spawn_proxy(make_app(up)).await;
+        let mut done = Value::Null;
+        for (turn, text) in ["q1", "q2"].iter().enumerate() {
+            let start = std::time::Instant::now();
+            done = turn_ok(&base, &turn_body("s-held", &done, json!(text))).await;
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(1), "turn {turn}: {took:?}");
+            assert_eq!(done["prefix_len"], 2 * (turn + 1));
+            assert_eq!(done["usage"]["completion_tokens"], 7);
+        }
+        // Turn 2 sent only "q2", and the provider got the full history.
+        let last = seen.lock().await[1]["messages"].clone();
+        let texts: Vec<_> = last
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| &m["content"])
+            .collect();
+        assert_eq!(texts, ["q1", "x", "q2"]);
+    }
+
+    /// Todo 014: an upstream that sends on after `[DONE]` does not move the end.
+    #[tokio::test]
+    async fn bytes_after_done_do_not_make_the_turn_longer() {
+        let first = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n";
+        let every = Some(Duration::from_millis(20));
+        let up = spawn_slow_upstream(first, ": wait\n\n", every).await;
+        let base = spawn_proxy(make_app(up)).await;
+        let start = std::time::Instant::now();
+        let text = delta_turn_bounded(&base, "s-tick").await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1), "{text}");
+        assert_eq!(parse_delta_done(&text).unwrap()["prefix_len"], 2);
+    }
+
+    /// Todo 014: the stored text is the text that the client got, also when the
+    /// end of the wait cuts an event. A cut line and an error are not forwarded.
+    #[tokio::test]
+    async fn held_socket_stores_only_what_the_client_got() {
+        let late = "data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}";
+        let error = ERROR_EVENT.trim_end();
+        for (tail, want) in [
+            (format!("{DONE}{late}"), "x"),
+            (format!("{DONE}{late}\n"), "xlate"),
+            (format!("{DONE}{late}\n\n"), "xlate"),
+            (format!("{DONE}{late}\n\n{late}\n"), "xlatelate"),
+            (format!("{DONE}event: error\n{error}"), "x"),
+            (format!("{DONE}event: error\n{}", &error[..40]), "x"),
+            // One newline between the events.
+            ("data: [DONE]\n".to_string(), "x"),
+            (format!("{late}\ndata: [DONE]\n"), "xlate"),
+            (format!("{late}\ndata: [DONE]\n{late}\n"), "xlatelate"),
+        ] {
+            let (up, _) = spawn_held_upstream(format!("{CHUNK}{FINISH}{tail}")).await;
+            let app = make_app(up);
+            let base = spawn_proxy(app.clone()).await;
+            let text = delta_turn_bounded(&base, "s-same").await.unwrap();
+            assert_eq!(parse_delta_done(&text).expect(&tail)["prefix_len"], 2);
+            assert!(text.contains("data: [DONE]\n"), "{tail:?}: {text}");
+            assert!(!text.contains("error"), "{tail:?}: {text}");
+            let got: String = text
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l.strip_prefix("data: ")?).ok())
+                .filter_map(|v| Some(v["choices"][0]["delta"]["content"].as_str()?.to_string()))
+                .collect();
+            assert_eq!(got, want, "forwarded, {tail:?}");
+            let stored = app.cache.messages(&tkey(&app, "s-same")).unwrap();
+            assert_eq!(stored[1]["content"], want, "stored, {tail:?}");
+        }
+    }
+
+    /// Todo 014: with no `[DONE]` and no `finish_reason`, a held socket is still a
+    /// cut reply. Only the idle timeout ends it, and nothing is saved.
+    #[tokio::test]
+    async fn held_socket_of_a_cut_reply_is_not_saved() {
+        let (up, _) = spawn_held_upstream(CHUNK.to_string()).await;
+        let mut cfg = test_config(up);
+        cfg.upstream_idle_timeout = DONE_GRACE * 5;
+        let app = app_from(cfg);
+        let base = spawn_proxy(app.clone()).await;
+        let start = std::time::Instant::now();
+        let text = delta_turn_bounded(&base, "s-cut-held").await.unwrap_err();
+        assert!(start.elapsed() >= DONE_GRACE * 4, "ended too early");
+        assert!(parse_delta_done(&text).is_none(), "{text}");
+        assert_eq!(sse_error_codes(&text), ["upstream_timeout"]);
+        assert_no_commit(&app, "s-cut-held").await;
     }
 
     /// P4: a reply that no layer can hold still ends with `delta.done`.
