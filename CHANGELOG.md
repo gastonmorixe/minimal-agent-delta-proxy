@@ -2,7 +2,7 @@
 
 Notable changes to `delta-proxy`. Versions follow semver.
 
-## Unreleased
+## 0.3.1 - 2026-12-25
 
 ### Fixed
 
