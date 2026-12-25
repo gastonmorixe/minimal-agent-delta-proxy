@@ -996,13 +996,15 @@ impl Cache {
             #[cfg(test)]
             slow_deletion: Duration::ZERO,
         };
+        // A busy lock at the first report must not give an empty one (O4).
+        let report = Mutex::new(state.report(0));
         let shared = Arc::new(Shared {
             state: Mutex::new(state),
             active: Mutex::default(),
             wake: Condvar::new(),
             tick: watch::Sender::new(()),
             closed: AtomicBool::new(false),
-            report: Mutex::default(),
+            report,
         });
         let (shared2, cache) = (shared.clone(), cfg.cache.clone());
         let thread = std::thread::Builder::new().name("disk".into());
@@ -2008,6 +2010,8 @@ pub mod fake {
         pub hang_late: bool,
         pub waiting: usize,
         pub slow: Duration,
+        /// Each call waits until the test sets this to false.
+        pub closed: bool,
         /// The next write panics.
         pub panic: bool,
         pub free: Option<u64>,
@@ -2038,6 +2042,9 @@ pub mod fake {
             lock(&self.0).waiting -= 1;
         }
         fn enter(&self, name: &'static str) -> Result<MutexGuard<'_, Control>, Fault> {
+            while lock(&self.0).closed {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let slow = lock(&self.0).slow;
             std::thread::sleep(slow);
             let mut c = lock(&self.0);
@@ -2263,10 +2270,14 @@ mod tests {
             let home = cfg.cache.home.clone();
             crate::home::init_home(&home).unwrap();
             cfg.cache.min_free_bytes = 1;
-            fake.set(|f| f.slow = Duration::from_millis(100));
+            fake.set(|f| {
+                f.slow = Duration::from_millis(100);
+                f.closed = true;
+            });
             let store = fake.clone();
             let c = Cache::start(&cfg, Box::new(|| Some(Box::new(store)))).unwrap();
             lock(&c.0.state).slow_deletion = Duration::from_millis(slow);
+            fake.set(|f| f.closed = false);
             until("scan", || c.report(0).contains("disk=ok scan=done")).await;
             fake.set(|f| f.slow = Duration::ZERO);
             let deleting = || {
@@ -2558,17 +2569,34 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn o4_report_before_the_store_is_open() {
         let fake = Fake::default();
-        fake.set(|f| f.slow = Duration::from_millis(300));
+        fake.set(|f| f.closed = true);
         let c = cache(&fake, 1 << 30);
-        let report = c.report(0);
-        assert!(report.contains("disk=opening"), "{report}");
-        assert!(
-            report.starts_with("restart_safe=no reason=opening"),
-            "{report}"
-        );
+        let (busy, live) = {
+            let mut s = lock(&c.0.state);
+            // Without this, a test thread that stops for 4 s gets `hung`.
+            s.call = None;
+            // The lock is busy here, so this is the first snapshot.
+            (c.report(0), s.report(0))
+        };
+        for report in [busy, live] {
+            assert!(report.contains("disk=opening"), "{report:?}");
+            assert!(
+                report.starts_with("restart_safe=no reason=opening"),
+                "{report:?}"
+            );
+        }
+        fake.set(|f| f.closed = false);
         until("open", || c.report(0).contains("disk=ok")).await;
         // With RAM only a stop loses the sessions, but no save failed.
         let c = Cache::start(&config("none", "ram"), Box::new(|| None)).unwrap();
+        let busy = {
+            let _s = lock(&c.0.state);
+            c.report(0)
+        };
+        assert!(
+            busy.starts_with("restart_safe=no reason=ram_only") && busy.contains("disk=off"),
+            "{busy:?}"
+        );
         save(&c, "s", message("x", &[])).await;
         assert!(c.report(0).contains("disk=off"));
         assert_eq!(c.flush(Duration::ZERO).await, (0, 0));

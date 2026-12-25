@@ -8,6 +8,7 @@ Notable changes to `delta-proxy`. Versions follow semver.
 
 - A provider that keeps its connection open after `data: [DONE]` no longer holds back the end of the turn. The proxy waits 100 ms for the provider to close, then it saves the turn and sends `delta.done`. Before, it waited until the connection closed, so the client stopped waiting and could not use the new turn as its prefix.
 - After a complete reply, a `data:` line that the proxy stores is now always sent to the client. Before, if the connection failed after such a line and before the blank line of its event, the stored text had more than the client got.
+- `delta-proxy monitor` always shows the cache lines after a start. Before, if the cache was busy at the first request of the monitor, that report had no `restart_safe` and no `disk=` value. Now it shows the state at the start: `disk=opening`, or `disk=off` with RAM only.
 
 ### Known limits
 
