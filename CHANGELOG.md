@@ -12,6 +12,7 @@ Notable changes to `delta-proxy`. Versions follow semver.
 ### Known limits
 
 - A provider that sends a `finish_reason` but no `[DONE]`, and keeps its connection open, still holds back `delta.done` until the connection closes or a timeout ends it.
+- A `usage` that comes more than 100 ms after `[DONE]` is lost when the provider keeps its connection open.
 
 ## 0.3.0 - 2026-12-24
 
